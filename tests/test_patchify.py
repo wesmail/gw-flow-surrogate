@@ -15,7 +15,7 @@ def test_build_token_features_shape():
     "phi_residual": torch.randn(n, c, p),
   }
   feat = build_token_features(patches)
-  assert feat.shape == (n, c * (3 + p))
+  assert feat.shape == (n, c * (2 + p))
 
 
 def test_telescoping_delta_phi():

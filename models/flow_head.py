@@ -53,6 +53,10 @@ class AdaLNBlock(nn.Module):
 class FlowMatchingHead(nn.Module):
   """Velocity field v(x_tau, tau | cond) over one token-feature vector."""
 
+  # True => regression mode: the head is a plain function of ``cond`` (noise
+  # input fixed to 0, flow time fixed to 0) and predicts the patch in ONE pass.
+  deterministic: bool = False
+
   def __init__(self, patch_dim: int, cond_dim: int, width: int = 256, depth: int = 3):
     super().__init__()
     self.in_proj = nn.Linear(patch_dim, width)
@@ -74,6 +78,17 @@ class FlowMatchingHead(nn.Module):
       h = blk(h, c)
     return self.out_proj(self.out_norm(h))
 
+  def predict(self, cond: torch.Tensor) -> torch.Tensor:
+    """Point prediction of the patch from ``cond`` alone (regression mode).
+
+    Always evaluated in fp32: a bf16 output is rounded by ~1e-3 rad per patch
+    in dphi, more than the ~3e-4 rad bias that drives the phase drift."""
+    with torch.autocast(device_type=cond.device.type, enabled=False):
+      c = cond.float()
+      x = c.new_zeros(c.shape[0], self.in_proj.in_features)
+      tau = c.new_zeros(c.shape[0])
+      return self(x, tau, c)
+
   @torch.no_grad()
   def sample(self, cond: torch.Tensor, patch_dim: int, n_steps: int = 20,
              temperature: float = 1.0) -> torch.Tensor:
@@ -86,6 +101,8 @@ class FlowMatchingHead(nn.Module):
   @torch.no_grad()
   def sample_from(self, x0: torch.Tensor, cond: torch.Tensor, n_steps: int) -> torch.Tensor:
     """Same Euler loop as ``sample``, starting from a pre-drawn ``x0`` (fp32)."""
+    if self.deterministic:                 # regression head: x0 and n_steps unused
+      return self.predict(cond)
     x = x0.float()
     dt = 1.0 / n_steps
     for i in range(n_steps):

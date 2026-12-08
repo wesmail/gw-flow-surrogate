@@ -1,3 +1,4 @@
+# Regression-head baseline: identical to n1000k_2p5m_final.yaml except head_mode.
 # Final recipe, 1M flagship trained from scratch (~3.1M params, paper label "2.5M").
 # 41 epochs x 7813 steps = 320,333 steps: the cosine schedule ends exactly on an epoch boundary.
 # The evaluated model is ALWAYS the end-of-schedule last.ckpt (no early stopping).
@@ -31,7 +32,7 @@ trainer:
     class_path: lightning.pytorch.loggers.TensorBoardLogger
     init_args:
       save_dir: logs/scale_study
-      name: n1000k_2p5m_final
+      name: n1000k_2p5m_regression
 
 model:
   d_model: 128
@@ -46,6 +47,7 @@ model:
   head_width: 128
   head_depth: 2
   num_horizons: 4
+  head_mode: regression         # ONLY difference from n1000k_2p5m_final.yaml
   n_sampling_steps: 20
   loss_on_context: true
   residual_scale: 0.08152        # from compute_residual_scale on data/n1000k
@@ -65,8 +67,8 @@ model:
   rollout_max_patches: 0
 
 data:
-  manifest_path: ./data/n1000k/manifest.parquet
-  norm_stats_path: ./data/n1000k/norm_stats.npz
+  manifest_path: /home/waleed/gw-flow-surrogate/n1000k/manifest.parquet
+  norm_stats_path: /home/waleed/gw-flow-surrogate/n1000k/norm_stats.npz
   batch_size: 128
   num_workers: 0
   persistent_workers: false

@@ -13,6 +13,7 @@ evaluations of the small flow head.
 
 from __future__ import annotations
 
+import os
 import warnings
 
 import torch
@@ -390,6 +391,11 @@ class GWFlowSurrogateModel(nn.Module):
 
       # (a) torch.compile + CUDA graphs via reduce-overhead
       try:
+        # torch.compile silently drops CUDA graphs here ("skipping cudagraphs due to
+        # mutated inputs": the KV cache is written in place), so (a) keeps the
+        # per-kernel launch overhead.  GW_FAST_ROUTE=cudagraph goes straight to (b).
+        if os.environ.get("GW_FAST_ROUTE", "").lower() == "cudagraph":
+          raise RuntimeError("route (a) skipped on request (GW_FAST_ROUTE=cudagraph)")
         compiled = torch.compile(
           core, mode="reduce-overhead", fullgraph=True, dynamic=False,
         )

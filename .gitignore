@@ -3,6 +3,7 @@ data/
 logs/
 lightning_logs/
 scaling/
+_to_delete/
 *.ckpt
 *.pt
 *.h5
@@ -50,3 +51,9 @@ scan_1M/
 resources/
 talk/
 eucaif_poster/
+
+# Cleanup leftovers and run logs
+_to_delete/
+*.log
+*.pkl
+*.pkl.old

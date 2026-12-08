@@ -116,7 +116,8 @@ class FMSource:
     """h22 from the flow-matching surrogate, theta-only, frozen protocol."""
 
     def __init__(self, checkpoint: str, manifest: str, norm_stats: str, device: str | None = None,
-                 n_steps: int = 12, seed: int = 1234, amp_mode: str = "pchip"):
+                 n_steps: int = 12, seed: int = 1234, amp_mode: str = "pchip",
+                 first_patch: str | None = None):
         import torch
         from datasets.patchify import n_patches_for
         from datasets.waveform_dataset import WaveformPatchDataset
@@ -151,6 +152,11 @@ class FMSource:
         self.base_noise = [torch.randn(1, self.D, device=self.dev, dtype=torch.float32)
                            for _ in range(self.N - 1)]
         self._fast_ok = None
+        # optional: first patch from a small network instead of NRHybSur3dq8 (standalone model)
+        self.first_net = None
+        if first_patch:
+            from models.first_patch_net import load_first_patch
+            self.first_net = load_first_patch(first_patch, self.dev)
 
     # -- the first true patch, as normalised token features ------------------ #
     def _batch_from_records(self, recs, theta):
@@ -210,11 +216,18 @@ class FMSource:
         """(B, T) complex128, geometric units, on self.t_M."""
         torch = self.torch
         q, chi1, chi2 = (np.atleast_1d(np.asarray(x, np.float64)) for x in (q, chi1, chi2))
-        recs = self.nr.records(q, chi1, chi2)
         theta = np.stack([q, chi1, chi2], 1)
         with torch.inference_mode():
-            b = self._batch_from_records(recs, theta)
-            first = b["token_features"][:, :1]
+            if self.first_net is not None:           # no reference waveform needed
+                th = torch.as_tensor(theta, dtype=torch.float32, device=self.dev)
+                b = {"theta": th}
+                for k, v in self.norm.items():
+                    b[k] = torch.as_tensor(np.asarray(v), dtype=torch.float32,
+                                           device=self.dev)[None].expand(len(th), -1)
+                first = self.first_net(th)
+            else:                                    # paper protocol: first patch from NRHybSur3dq8
+                b = self._batch_from_records(self.nr.records(q, chi1, chi2), theta)
+                first = b["token_features"][:, :1]
             gen = self._generate(first, b["theta"])
             h = self._reconstruct(torch.cat([first, gen], dim=1), b)
         return h.cpu().numpy()

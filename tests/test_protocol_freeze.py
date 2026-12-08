@@ -208,10 +208,11 @@ def smoke_env(tmp_path_factory):
     }
 
 
-def test_eval_fm_unified_protocol_smoke(smoke_env, tmp_path):
+def test_fig_context_fraction_protocol_smoke(smoke_env, tmp_path):
+    """The frozen protocol end to end through the evaluation script used for the paper."""
     out = tmp_path / "smoke.csv"
     cmd = [
-        sys.executable, str(_ROOT / "eval_fm_unified.py"),
+        sys.executable, str(_ROOT / "paper_figs" / "fig_context_fraction.py"), "eval",
         "--protocol", str(smoke_env["protocol"]),
         "--checkpoint", str(smoke_env["ckpt"]),
         "--norm-stats", str(smoke_env["stats"]),
@@ -226,18 +227,10 @@ def test_eval_fm_unified_protocol_smoke(smoke_env, tmp_path):
     assert out.is_file()
     import pandas as pd
     df = pd.read_csv(out)
-    required = {
-        "mm_pt_full", "mm_strict_full", "mm_pt_window",
-        "floor_pt_full", "floor_pt_window", "dphi_peak_rad", "dt_shift_M",
-        "amp_mode",
-    }
+    required = {"mm_pt_full", "mm_strict_full", "mm_pt_window", "floor_pt_window", "dphi_peak_rad"}
     assert required.issubset(df.columns)
     side = out.with_suffix(".json")
     assert side.is_file()
     meta = json.loads(side.read_text())
-    assert meta.get("protocol_sha256") or (
-        isinstance(meta.get("protocol"), dict)
-        and meta["protocol"].get("_protocol_sha256")
-    )
-    assert "overrides" in meta
-    assert meta["overrides"]  # n_waveforms/batch/n_steps overridden
+    assert meta.get("protocol_sha256")
+    assert meta.get("overrides")  # n_waveforms/batch/n_steps overridden

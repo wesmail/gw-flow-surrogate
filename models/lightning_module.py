@@ -51,6 +51,7 @@ class GWFlowSurrogateLit(LightningModule):
     head_depth: int = 3,
     num_horizons: int = 4,
     n_sampling_steps: int = 20,
+    head_mode: str = "flow",        # "flow" (default) or "regression" (same head, no noise)
     # loss
     loss_on_context: bool = True,
     residual_scale: float = 1.0,
@@ -76,6 +77,8 @@ class GWFlowSurrogateLit(LightningModule):
     super().__init__()
     if amp_mode not in AMP_MODES:
       raise ValueError(f"amp_mode must be one of {AMP_MODES}, got {amp_mode!r}")
+    if head_mode not in ("flow", "regression"):
+      raise ValueError(f"head_mode must be 'flow' or 'regression', got {head_mode!r}")
     self.save_hyperparameters()
 
     feat_dim = GWFlowSurrogateModel.feature_dim(n_channels, patch_len)
@@ -93,6 +96,7 @@ class GWFlowSurrogateLit(LightningModule):
       grad_ckpt=grad_ckpt,
       use_abs_time=use_abs_time,
     )
+    self.model.head.deterministic = head_mode == "regression"
 
   # ------------------------------------------------------------------ #
   # GPU patchify (unchanged pipeline + residual scaling)                #
@@ -194,12 +198,15 @@ class GWFlowSurrogateLit(LightningModule):
     cond = torch.cat(conds, dim=0)                       # (M, d_model)
     tgt = torch.cat(tgts, dim=0)                         # (M, D)
 
-    tau = torch.rand(tgt.shape[0], device=tgt.device, dtype=tgt.dtype)
-    x0 = torch.randn_like(tgt)
-    x_tau = (1 - tau[:, None]) * x0 + tau[:, None] * tgt
-    v_star = tgt - x0
-    v_pred = self.model.head(x_tau, tau, cond)
-    sq = (v_pred - v_star).pow(2)                        # (M, D)
+    if self.model.head.deterministic:                    # regression: predict the patch itself
+      sq = (self.model.head.predict(cond) - tgt).pow(2)  # (M, D)
+    else:
+      tau = torch.rand(tgt.shape[0], device=tgt.device, dtype=tgt.dtype)
+      x0 = torch.randn_like(tgt)
+      x_tau = (1 - tau[:, None]) * x0 + tau[:, None] * tgt
+      v_star = tgt - x0
+      v_pred = self.model.head(x_tau, tau, cond)
+      sq = (v_pred - v_star).pow(2)                      # (M, D)
     w = self._feature_weights(sq.shape[-1], sq.device, sq.dtype)
     if w is None:                                        # all weights 1: old loss, unchanged
       loss = sq.mean()

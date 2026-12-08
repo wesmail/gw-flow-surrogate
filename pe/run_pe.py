@@ -287,6 +287,8 @@ def main() -> None:
     ap.add_argument("--token-workers", type=int, default=0,
                     help="processes for NRHybSur3dq8 (start tokens / reference); 0 = serial")
     ap.add_argument("--seed", type=int, default=150914)
+    ap.add_argument("--first-patch", default=None,
+                    help="first_patch.pt: learned first patch for --model fm (no NRHybSur3dq8 per likelihood)")
     ap.add_argument("--test", action="store_true", help="no sampling: checks and timing only")
     a = ap.parse_args()
     warnings.filterwarnings("ignore")
@@ -298,7 +300,7 @@ def main() -> None:
     pool = None
     from pe.fm_waveform import FMSource, NRSource
     if a.model == "fm":
-        fm = FMSource(a.checkpoint, a.manifest, a.norm_stats)
+        fm = FMSource(a.checkpoint, a.manifest, a.norm_stats, first_patch=a.first_patch)
         nr = fm.nr
         source, pad = fm, True
     else:
