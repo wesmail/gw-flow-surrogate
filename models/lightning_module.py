@@ -73,12 +73,16 @@ class GWFlowSurrogateLit(LightningModule):
     amp_mode: str = "constant",
     la_weight: float = 1.0,         # loss weight of the log-amplitude feature
     dphi_weight: float = 1.0,       # loss weight of the phase-advance feature
+    self_feed_prob: float = 0.0,    # share of context tokens replaced by own predictions (0 = off)
+    self_feed_steps: int = 12,      # Euler steps for those predictions (use the inference value)
   ) -> None:
     super().__init__()
     if amp_mode not in AMP_MODES:
       raise ValueError(f"amp_mode must be one of {AMP_MODES}, got {amp_mode!r}")
     if head_mode not in ("flow", "regression"):
       raise ValueError(f"head_mode must be 'flow' or 'regression', got {head_mode!r}")
+    if not 0.0 <= self_feed_prob <= 1.0:
+      raise ValueError(f"self_feed_prob must be between 0 and 1, got {self_feed_prob}")
     self.save_hyperparameters()
 
     feat_dim = GWFlowSurrogateModel.feature_dim(n_channels, patch_len)
@@ -175,10 +179,36 @@ class GWFlowSurrogateLit(LightningModule):
     self.log(f"{stage}_loss_res", parts[..., 2:].mean(), on_step=on_step, on_epoch=True,
              batch_size=batch_size)
 
+  @torch.no_grad()
+  def _self_feed(self, feat: torch.Tensor, theta: torch.Tensor, prob: float) -> torch.Tensor:
+    """Context tokens with a random share `prob` replaced by the model's own predictions.
+
+    Training normally shows the model the TRUE history; at inference it reads
+    its own, slightly wrong, patches.  Here each patch is predicted once from
+    the true history (as at inference, but one step deep) and mixed into the
+    context, so the model learns to predict the true next patch from an
+    imperfect history.  The first token is never replaced (it is given at
+    inference).  No gradient flows through this pass; the caller keeps the
+    TRUE tokens as targets.
+    """
+    B, N, D = feat.shape
+    was_training = self.model.training
+    self.model.eval()
+    z, _ = self.model.encode(feat, theta)
+    cond = (z[:, :N - 1] + self.model.horizon_emb.weight[0]).reshape(-1, z.shape[-1])
+    pred = self.model.head.sample(cond, D, int(self.hparams.self_feed_steps), 1.0)
+    self.model.train(was_training)
+    use = torch.rand(B, N - 1, 1, device=feat.device) < prob
+    out = feat.clone()
+    out[:, 1:] = torch.where(use, pred.view(B, N - 1, D).to(feat.dtype), feat[:, 1:])
+    return out
+
   def _flow_loss(self, batch: dict[str, torch.Tensor], stage: str) -> torch.Tensor:
     batch = self._patchify_batch(batch)
-    feat = batch["token_features"]                       # (B, N, D)
-    z, _ = self.model.encode(feat, batch["theta"])       # (B, N, d_model)
+    feat = batch["token_features"]                       # (B, N, D)  targets: always the true tokens
+    prob = float(getattr(self.hparams, "self_feed_prob", 0.0))
+    context = self._self_feed(feat, batch["theta"], prob) if stage == "train" and prob > 0 else feat
+    z, _ = self.model.encode(context, batch["theta"])    # (B, N, d_model)
 
     N = feat.shape[1]
     ctx = int(batch["context_patches"][0].item())

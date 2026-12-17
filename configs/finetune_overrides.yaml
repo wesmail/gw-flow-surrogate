@@ -1,0 +1,28 @@
+# Fine-tuning from a trained checkpoint: loaded AFTER the flagship config, so
+# the model, loss weights, data and batch size are IDENTICAL to the flagship.
+#
+#   python main.py fit --config configs/n1000k_2p5m_final.yaml \
+#                      --config configs/finetune_overrides.yaml \
+#                      --init_weights <last.ckpt of the flagship> \
+#                      --trainer.logger.init_args.name <run name> \
+#                      [--model.self_feed_prob 0.5] [--model.dphi_weight 100]
+#
+# Only two things change:
+#   1. a short schedule of its own: 5 epochs (5 x 7813 steps), 500 warm-up
+#      steps, then cosine from 1e-4 to 1e-5. The optimizer starts fresh.
+#   2. logs go to logs/finetune/<run name>/.
+# Run it ONCE WITHOUT any extra flag as the control: two trainings differ, so a
+# change only counts if it beats the control, not just the flagship.
+trainer:
+  max_steps: 39065
+  logger:
+    class_path: lightning.pytorch.loggers.TensorBoardLogger
+    init_args:
+      save_dir: logs/finetune
+      name: PLACEHOLDER            # set on the command line
+
+model:
+  learning_rate: 3.0e-5
+  warmup_steps: 500
+  max_steps: 39065                 # = trainer.max_steps
+  min_lr_ratio: 0.1
