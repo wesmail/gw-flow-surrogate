@@ -24,12 +24,14 @@ training set (see compute_residual_scale below).
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import torch
 from lightning.pytorch import LightningModule
 
 from datasets.patchify import build_token_features_batched, patchify_tracks_batched
 from models.amp_interp import AMP_MODES, log_amp_per_sample
+from models.patch_layout import PatchLayout
 from models.surrogate import GWFlowSurrogateModel
 
 
@@ -75,6 +77,11 @@ class GWFlowSurrogateLit(LightningModule):
     dphi_weight: float = 1.0,       # loss weight of the phase-advance feature
     self_feed_prob: float = 0.0,    # share of context tokens replaced by own predictions (0 = off)
     self_feed_steps: int = 12,      # Euler steps for those predictions (use the inference value)
+    # Patches of different length (models/patch_layout.py).  None = the uniform flagship
+    # layout, whose code path is untouched.  Runs are [patch length, count] in time order;
+    # every token still holds `patch_len` phase values.
+    patch_layout: list[list[int]] | None = None,
+    layout_stats_path: str | None = None,   # per-run statistics from scripts/make_layout_stats.py
   ) -> None:
     super().__init__()
     if amp_mode not in AMP_MODES:
@@ -102,11 +109,34 @@ class GWFlowSurrogateLit(LightningModule):
     )
     self.model.head.deterministic = head_mode == "regression"
 
+    # Variable-length layout: one object does waveform -> tokens and tokens -> waveform.
+    # It is a sub-module, so its statistics are saved in (and restored from) checkpoints;
+    # the file is only needed before the first training run.
+    self.layout: PatchLayout | None = None
+    if patch_layout:
+      if n_channels != 1:
+        raise ValueError("patch_layout supports one channel (the (2,2) mode) only")
+      self.layout = PatchLayout(patch_layout, n_values=patch_len, amp_mode=amp_mode)
+      if layout_stats_path and Path(layout_stats_path).is_file():
+        self.layout.load_stats(layout_stats_path)
+
+  def on_fit_start(self) -> None:
+    # Training on un-normalised tokens would silently give a bad model: stop early instead.
+    if self.layout is not None and not bool(self.layout.stats_ready):
+      raise RuntimeError(
+        "patch_layout is set but its statistics are missing: run scripts/make_layout_stats.py "
+        f"and point model.layout_stats_path to the file (got {self.hparams.layout_stats_path!r})")
+
   # ------------------------------------------------------------------ #
   # GPU patchify (unchanged pipeline + residual scaling)                #
   # ------------------------------------------------------------------ #
   def _patchify_batch(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     if "token_features" in batch:
+      return batch
+    if self.layout is not None:      # variable-length layout: tokens straight from the tracks
+      feat = self.layout.encode(batch["log_a_track"][:, 0], batch["phi_track"][:, 0])
+      batch["token_features"] = feat                                   # (B, n, 2 + patch_len)
+      batch["mask"] = torch.ones(feat.shape[:2], dtype=torch.bool, device=feat.device)
       return batch
 
     patches = patchify_tracks_batched(
@@ -293,9 +323,43 @@ class GWFlowSurrogateLit(LightningModule):
     amp = torch.exp(la_t).view(B, n, patch_len)
     return (amp * torch.exp(-1j * phase)).reshape(B, n * patch_len)
 
+  def _rollout_mismatch_layout(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Free-running mismatch for a variable-length layout (same quantity as below).
+
+    The first `ctx` tokens are given, the rest is generated; truth and prediction
+    are decoded by the same PatchLayout.decode and compared after the given part.
+    """
+    feat = batch["token_features"]
+    ctx = max(int(batch["context_patches"][0].item()), 1)
+    W = min(self.hparams.rollout_n_waveforms, feat.shape[0])
+    S = self.hparams.rollout_n_samples
+    n_gen = self.layout.n_tokens - ctx                   # always the full waveform: decode needs every token
+    seed = feat[:W, :ctx]
+    gen = self.model.generate(
+      seed, batch["theta"][:W], n_gen,
+      n_steps=self.hparams.n_sampling_steps, n_samples=S,
+      temperature=self.hparams.rollout_temperature,
+      mean_of=self.hparams.rollout_mean_of,
+    )                                                    # (W, S, n_gen, D)
+    skip = int(self.layout.edges[ctx])                   # samples covered by the given tokens
+    h_true = self.layout.waveform(feat[:W].float())[:, skip:]
+    mismatches = []
+    for s_idx in range(S):
+      tokens = torch.cat([seed, gen[:, s_idx].to(seed.dtype)], dim=1).float()
+      h_pred = self.layout.waveform(tokens)[:, skip:]
+      num = torch.abs((h_pred * h_true.conj()).sum(dim=1))
+      den = torch.sqrt((h_pred.abs() ** 2).sum(1) * (h_true.abs() ** 2).sum(1)).clamp_min(1e-30)
+      mismatches.append(1.0 - num / den)                 # (W,)
+    mm = torch.stack(mismatches, dim=1)                  # (W, S)
+    if S > 1:
+      self.log("val_mismatch_best", mm.min(dim=1).values.mean(), on_step=False, on_epoch=True)
+    return mm.mean()
+
   @torch.no_grad()
   def _rollout_mismatch(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
     batch = self._patchify_batch(batch)
+    if self.layout is not None:
+      return self._rollout_mismatch_layout(batch)
     if "norm_log_a_mean" not in batch:
       return batch["token_features"].new_tensor(1.0)
     P = self.hparams.patch_len

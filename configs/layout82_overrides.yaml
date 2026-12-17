@@ -1,0 +1,29 @@
+# Variable-length patch layout: loaded AFTER the flagship config, so the network,
+# loss weights, schedule, data and batch size are IDENTICAL to the flagship.
+# Any difference in the result then comes from the layout alone.
+#
+#   # once, before the first training (writes model.layout_stats_path):
+#   python scripts/make_layout_stats.py --config configs/layout82_overrides.yaml
+#
+#   python main.py fit --config configs/n1000k_2p5m_final.yaml \
+#                      --config configs/layout82_overrides.yaml
+#
+# Only two things change:
+#   1. the patch layout: 82 tokens per waveform instead of 320
+#      (measured with scripts/measure_floor.py: representation error 3.0e-6 instead of 4.5e-5).
+#          35 patches of 256 samples   inspiral, t < -520 M      (phase is smooth: nothing is lost)
+#          29 patches of  32 samples   -520 M .. -56 M           (as in the flagship)
+#          13 patches of  16 samples   -56 M .. +48 M            (amplitude peak: removes the floor)
+#           5 patches of  32 samples   +48 M .. +128 M           (ringdown)
+#      Every token still holds patch_len = 32 phase values, so the network is unchanged.
+#   2. logs go to logs/dev/layout82/.
+trainer:
+  logger:
+    class_path: lightning.pytorch.loggers.TensorBoardLogger
+    init_args:
+      save_dir: logs/dev
+      name: layout82
+
+model:
+  patch_layout: [[256, 35], [32, 29], [16, 13], [32, 5]]     # [patch length in samples, count], in time order
+  layout_stats_path: ./data/n1000k/layout82_stats.npz        # from scripts/make_layout_stats.py; stored in checkpoints

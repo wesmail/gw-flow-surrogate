@@ -24,6 +24,9 @@ Reading the result:
                 more data helps.
   tf    ~  floor  the network is as good as the representation allows.
 
+Works for the uniform flagship layout and for variable-length layouts
+(models/patch_layout.py); the layout is read from the checkpoint.
+
 No training. Run from the repo root:
 
     python scripts/eval_teacher_forced.py --checkpoint "$FT" \\
@@ -79,7 +82,12 @@ def main() -> None:
     P, rscale, D = int(lit.hparams.patch_len), float(lit.hparams.residual_scale), model.feat_dim
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
-    N = n_patches_for(ds.n_time, P); usable = N * P
+    layout = getattr(lit, "layout", None)            # None = uniform flagship layout
+    if layout is None:
+        N = n_patches_for(ds.n_time, P); usable = N * P
+    else:                                            # variable-length layout stored in the checkpoint
+        N, usable = layout.n_tokens, layout.total
+        print("layout:", layout.describe())
     row0 = a.first_row; row1 = min(len(ds), row0 + a.n_waveforms); bs = a.batch_size
     if row1 <= row0:
         raise SystemExit(f"no rows: split {a.split!r} has {len(ds)} waveforms, first row {row0}")
@@ -91,6 +99,8 @@ def main() -> None:
 
     def reconstruct(feat, b):                       # identical to scripts/eval_stride.py
         feat = feat.double()
+        if layout is not None:                      # the layout's own decoder (same as in training)
+            return layout.waveform(feat)
         la_m = b["norm_log_a_mean"][:, :1].double(); la_s = b["norm_log_a_std"][:, :1].double()
         dp_m = b["norm_dphi_mean"][:, :1].double(); dp_s = b["norm_dphi_std"][:, :1].double()
         la = log_amp_per_sample(feat[..., 0] * la_s + la_m, P, a.amp_mode)
