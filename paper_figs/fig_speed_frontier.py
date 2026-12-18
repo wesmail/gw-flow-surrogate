@@ -81,6 +81,10 @@ def run_time(a: argparse.Namespace) -> None:
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
     N = n_patches_for(ds.n_time, P)
+    from protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, a.amp_mode)  # None = uniform flagship (path unchanged)
+    if layout is not None:                                  # variable-length layout stored in the checkpoint
+        N = layout.n_tokens
     Bmax = max(a.batch_sizes)
     rows_avail = min(len(ds), Bmax)
     batch = next(iter(DataLoader(Subset(ds, range(rows_avail)), batch_size=rows_avail,
@@ -97,6 +101,8 @@ def run_time(a: argparse.Namespace) -> None:
         gen = lit.model.generate(first[:Bn], theta[:Bn], N - 1, n_steps=n_steps, n_samples=1,
                                  temperature=1.0, mean_of=1)[:, 0]
         feat = torch.cat([first[:Bn], gen], dim=1).double()
+        if layout is not None:                              # the layout's own decoder (timed as well)
+            return layout.waveform(feat).cpu().numpy()
         la = log_amp_per_sample(feat[..., 0] * norm["norm_log_a_std"][:Bn, :1].double()
                                 + norm["norm_log_a_mean"][:Bn, :1].double(), P, a.amp_mode)
         dphi = feat[..., 1] * norm["norm_dphi_std"][:Bn, :1].double() + norm["norm_dphi_mean"][:Bn, :1].double()
@@ -106,7 +112,7 @@ def run_time(a: argparse.Namespace) -> None:
         return (torch.exp(la) * torch.exp(-1j * ph)).cpu().numpy()     # waveform on the host
 
     gpu = torch.cuda.get_device_name(0) if cuda else "cpu"
-    print(f"device {gpu}; {N} patches; timing theta -> h(t) on host; amp={a.amp_mode}")
+    print(f"device {gpu}; {N} tokens; timing theta -> h(t) on host; amp={a.amp_mode}")
     rows = []
     with torch.inference_mode():
         for n_steps in a.steps:

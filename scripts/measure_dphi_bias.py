@@ -85,6 +85,9 @@ def main() -> None:
         lit = GWFlowSurrogateLit.load_from_checkpoint(a.checkpoint, map_location=dev,
                                                       use_abs_time=False)
     lit.eval().to(dev)
+    from paper_figs.protocol_utils import require_uniform  # noqa: E402
+    require_uniform(lit, "measure_dphi_bias.py",
+                    "Use scripts/eval_teacher_forced.py: its zone table gives the same bias per time zone.")
     P = int(lit.hparams.patch_len)
     D = lit.model.feat_dim
 

@@ -281,6 +281,77 @@ def reconstruct_fp64(
     return torch.exp(la_t) * torch.exp(-1j * phase.reshape(la.shape[0], -1))
 
 
+# --------------------------------------------------------------------------- #
+# Token layouts (uniform flagship or variable-length, models/patch_layout.py)  #
+# --------------------------------------------------------------------------- #
+def checkpoint_layout(lit: Any, n_time: int, amp_mode: str | None = None) -> Any:
+    """The checkpoint's variable-length layout, or ``None`` for the uniform flagship.
+
+    A model trained with ``model.patch_layout`` carries its layout and its
+    per-zone statistics inside the checkpoint (``lit.layout``).  Its tokens must
+    be decoded by ``layout.waveform``: the uniform decoder (``reconstruct_fp64``)
+    would give a wrong waveform without any error.  Every script that rebuilds
+    waveforms from a checkpoint calls this once and branches on the result; the
+    uniform path is left exactly as it was, so flagship numbers cannot change.
+
+    ``amp_mode`` is the evaluation's amplitude rule (constant / linear / pchip);
+    it is applied to the layout's decoder, as the uniform path applies it to
+    ``log_amp_per_sample``.  ``None`` keeps the rule stored with the model.
+    """
+    layout = getattr(lit, "layout", None)
+    if layout is None:
+        return None
+    if not bool(layout.stats_ready):
+        raise RuntimeError("this layout checkpoint has no per-zone statistics; it cannot be decoded "
+                           "(train with model.layout_stats_path from scripts/make_layout_stats.py)")
+    if layout.total > n_time:
+        raise RuntimeError(f"the layout covers {layout.total} samples but the data have only {n_time}")
+    if amp_mode is not None:
+        if amp_mode not in AMP_MODES:
+            raise ValueError(f"amp_mode must be one of {AMP_MODES}, got {amp_mode!r}")
+        layout.amp_mode = amp_mode
+    print("layout:", layout.describe(), f"| amplitude rule {layout.amp_mode}")
+    return layout
+
+
+def require_uniform(lit: Any, script: str, instead: str) -> None:
+    """Stop with a clear message if ``lit`` uses a variable-length layout.
+
+    For the few diagnostics that are built around equal 32-sample patches; a
+    silent wrong answer on a layout model would be worse than no answer.
+    """
+    layout = getattr(lit, "layout", None)
+    if layout is not None:
+        raise SystemExit(f"{script} works with the uniform 32-sample layout only; this checkpoint uses "
+                         f"{layout.describe()}.  {instead}")
+
+
+def token_edges(layout: Any, n_tokens: int, patch_len: int) -> np.ndarray:
+    """First sample of every token, plus the end: ``(n_tokens + 1,)`` integers.
+
+    Uniform: ``0, P, 2P, ...``.  Layout: the layout's own edges (256-sample
+    patches in the inspiral, 16 at the merger, ...).  ``edges[k]`` is the number
+    of samples covered by the first ``k`` tokens.
+    """
+    if layout is None:
+        return np.arange(n_tokens + 1, dtype=np.int64) * int(patch_len)
+    return layout.edges.detach().cpu().numpy().astype(np.int64)
+
+
+def tokens_at_fraction(frac: float, edges: np.ndarray, uniform: bool) -> int:
+    """Number of tokens that cover the first ``frac`` of the waveform.
+
+    Uniform: ``round(frac * N)``, exactly as before (flagship results unchanged).
+    Layout: a fraction of the TOKENS is not a fraction of the WAVEFORM (one
+    inspiral token covers 16 merger tokens' worth of samples), so take the token
+    edge closest in time to ``frac * total``.  For uniform edges both agree.
+    """
+    n_tokens = len(edges) - 1
+    if uniform:
+        return int(round(frac * n_tokens))
+    return int(np.argmin(np.abs(edges - frac * edges[-1])))
+
+
 def original_waveform(batch: dict[str, torch.Tensor], n_samples: int) -> torch.Tensor:
     """HDF5 tracks → ``h = exp(log_a) * exp(-i (φ − φ[0]))``, fp64, length ``n_samples``."""
     la = batch["log_a_track"][:, 0, :n_samples].double()

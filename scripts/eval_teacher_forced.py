@@ -92,12 +92,12 @@ def main() -> None:
     P, rscale, D = int(lit.hparams.patch_len), float(lit.hparams.residual_scale), model.feat_dim
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
-    layout = getattr(lit, "layout", None)            # None = uniform flagship layout
+    from paper_figs.protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, a.amp_mode)  # None = uniform flagship layout
     if layout is None:
         N = n_patches_for(ds.n_time, P); usable = N * P
     else:                                            # variable-length layout stored in the checkpoint
         N, usable = layout.n_tokens, layout.total
-        print("layout:", layout.describe())
     row0 = a.first_row; row1 = min(len(ds), row0 + a.n_waveforms); bs = a.batch_size
 
     # Time zones for the per-zone phase table: zone index of every token, and the zone borders in samples.

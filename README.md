@@ -248,7 +248,7 @@ The test split has 5000 waveforms. Rows **0–999** are for tuning; rows
 **1000–4999** are held out and give the reported numbers. The mismatch is the
 white-noise mismatch over the full waveform, optimised over time and phase.
 
-### 6.1 Frozen protocol (v1, paper)
+### 6.1 Frozen protocol and Table 1 (both models)
 
 Canonical file: [`results/protocol/PROTOCOL.yaml`](results/protocol/PROTOCOL.yaml).
 
@@ -265,7 +265,34 @@ python paper_figs/fig_context_fraction.py eval --checkpoint "$FT" \
   --split test --n-waveforms 5000 --fractions 0 \
   --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
   --out results/headline_K12_M1.csv
+python scripts/headline_table.py results/headline_K12_M1.csv --latex    # Table 1
 ```
+
+The v2 model uses the same command; the scripts read the token layout from the
+checkpoint (5–10 min each on the laptop, estimate):
+
+```bash
+C=logs/finetune/layout82_recipe_long/version_0/checkpoints
+python paper_figs/fig_context_fraction.py eval --checkpoint $C/avg_7_9.ckpt \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --split test --n-waveforms 5000 --fractions 0 \
+  --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
+  --out results/headline_82_avg79.csv
+python scripts/headline_table.py results/headline_82_avg79.csv --latex   # Table 1
+python paper_figs/fig_dephasing.py --checkpoint $C/avg_7_9.ckpt \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --eval-csv results/headline_82_avg79.csv --out fm_dephasing_82          # Figure 4
+```
+
+- `headline_table.py` prints the four rows of Table 1 (held out, tuning,
+  χ_eff > 0.4, gauge-fixed) with 95 % bootstrap intervals. Check it on the v1
+  CSV first: held out 3.25 × 10⁻⁴ [3.16, 3.33], 96.6 % [96.0, 97.2].
+- The v2 waveform covers 10 256 samples, the v1 waveform 10 240 (8 M more
+  ringdown for v2).
+- The v2 median should be close to the 5.03 × 10⁻⁵ of §6.2. That number comes
+  from `eval_teacher_forced.py`, a different script with the same generation,
+  settings and full-length mismatch; a small difference from GPU
+  non-determinism is possible.
 
 ### 6.2 Error budget (both models)
 
@@ -319,7 +346,7 @@ python scripts/error_map_calibration.py --csv results/headline_K12_M1.csv \
 
 So far it has been calibrated for v1 only.
 
-### 6.4 Paper figure scripts (v1)
+### 6.4 Paper figure scripts (both models)
 
 | Script | Figure | Command |
 |--------|--------|---------|
@@ -332,7 +359,10 @@ So far it has been calibrated for v1 only.
 | `fig_speed_frontier.py` | timing and speed–accuracy frontier | see [§8](#8-speed) |
 | `fig_pe.py` | PE corner plots, bias against SNR, PE table | `python paper_figs/fig_pe.py --results results/pe --out fm_pe` |
 
-Figures go to `paper_figs/out/`.
+Every script that regenerates waveforms (`fig_context_fraction`, `fig_waveform`,
+`fig_dephasing`, `fig_calibration`, `fig_speed_frontier`) reads the token layout
+from the checkpoint, so the same commands work for v2 (replace `"$FT"` and the
+CSV name). Figures go to `paper_figs/out/`.
 
 ---
 
@@ -468,9 +498,10 @@ Each run writes `posterior.csv`, `summary.json` and the nessai state to
 | `scripts/make_layout_stats.py` | per-zone normalisation for a v2 layout |
 | `scripts/average_checkpoints.py` | averages the weights of several epochs of one run |
 | `scripts/train_numerics.py` | runs any script under bf16 autocast, as in training: `python scripts/train_numerics.py <script> <args>` |
-| `scripts/measure_dphi_bias.py` | systematic against random part of the per-patch phase-advance error (v1) |
-| `scripts/eval_stride.py` | accuracy when several patches are drawn per transformer step (v1; it was worse) |
-| `scripts/first_patch_tool.py` | fit and evaluate the first-patch network (v1) |
+| `scripts/headline_table.py` | Table 1 from an evaluation CSV, with bootstrap intervals (§6.1) |
+| `scripts/measure_dphi_bias.py` | systematic against random part of the per-patch phase-advance error (v1 only; refuses v2, use `eval_teacher_forced.py`) |
+| `scripts/eval_stride.py` | accuracy when several patches are drawn per transformer step (both models; it was worse for v1) |
+| `scripts/first_patch_tool.py` | fit and evaluate the first-patch network (v1 only; refuses v2 until it has its own) |
 | `scripts/error_map_calibration.py` | error map with conformal bound (§6.3) |
 
 Example, representation floor for several layouts:

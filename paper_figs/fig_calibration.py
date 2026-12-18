@@ -78,6 +78,10 @@ def run_eval(a: argparse.Namespace) -> None:
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
     N = n_patches_for(ds.n_time, P); usable = N * P
+    from protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, amp_mode)      # None = uniform flagship (path unchanged)
+    if layout is not None:                                 # variable-length layout stored in the checkpoint
+        N, usable = layout.n_tokens, layout.total
     n_eval = min(int(meta.get("n_waveforms", len(ds))), len(ds))
     row0 = a.first_row; row1 = min(n_eval, row0 + a.n_waveforms)
     print(f"rows {row0}..{row1 - 1}, S={a.S} samples each; theta-only; n_steps={n_steps} "
@@ -87,6 +91,8 @@ def run_eval(a: argparse.Namespace) -> None:
 
     def reconstruct(feat, b):
         feat = feat.double()
+        if layout is not None:                     # the layout's own decoder, as in training
+            return layout.waveform(feat)
         la_m = b["norm_log_a_mean"][:, :1].double(); la_s = b["norm_log_a_std"][:, :1].double()
         dp_m = b["norm_dphi_mean"][:, :1].double(); dp_s = b["norm_dphi_std"][:, :1].double()
         la = log_amp_per_sample(feat[..., 0] * la_s + la_m, P, amp_mode)

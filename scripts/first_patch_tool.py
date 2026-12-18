@@ -61,6 +61,10 @@ def _first_tokens(lit, manifest, norm_stats, split, n, dev, batch_size=256):
 def run_fit(a) -> None:
     dev = torch.device(a.device)
     lit = GWFlowSurrogateLit.load_from_checkpoint(a.checkpoint, map_location=dev).eval().to(dev)
+    from paper_figs.protocol_utils import require_uniform  # noqa: E402
+    require_uniform(lit, "first_patch_tool.py fit",
+                    "A layout model needs its own first-patch network (its first token is one 256-sample patch); "
+                    "not written yet.")
     rscale = float(lit.hparams.residual_scale)
     with torch.no_grad():
         xt, yt, (la_s, dp_s) = _first_tokens(lit, a.manifest, a.norm_stats, "train", a.n_train, dev)
@@ -97,6 +101,10 @@ def run_fit(a) -> None:
 def run_eval(a) -> None:
     dev = torch.device(a.device)
     lit = GWFlowSurrogateLit.load_from_checkpoint(a.checkpoint, map_location=dev).eval().to(dev)
+    from paper_figs.protocol_utils import require_uniform  # noqa: E402
+    require_uniform(lit, "first_patch_tool.py eval",
+                    "A layout model needs its own first-patch network (its first token is one 256-sample patch); "
+                    "not written yet.")
     net = load_first_patch(a.first_patch, dev)
     P, rscale = int(lit.hparams.patch_len), float(lit.hparams.residual_scale)
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,

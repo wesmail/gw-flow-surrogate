@@ -50,6 +50,15 @@ fraction, phase+time-optimised and strict, with the representation floor;
 A summary table (median / p90 / p99 / fraction below target) is printed and
 written next to the CSV as *_summary.csv.
 
+Both models
+-----------
+The script reads the token layout from the checkpoint. The v1 flagship (320
+equal 32-sample patches) runs exactly as before. A variable-length layout (v2,
+82 tokens, models/patch_layout.py) is decoded with its own decoder; its
+waveform covers 10256 samples instead of 10240, and a "fraction" is counted in
+time (the token edge nearest to that fraction of the samples), not in tokens.
+The .json sidecar records ``patch_layout`` and the sample ranges used.
+
 RUN FROM THE REPO ROOT.
 """
 from __future__ import annotations
@@ -69,10 +78,13 @@ sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_PKG))
 from style import C, apply_style, save  # noqa: E402
 from protocol_utils import (  # noqa: E402
+    checkpoint_layout,
     mismatches,
     reconstruct_fp64,
     resolve_norm_stats,
     sha256_file,
+    token_edges,
+    tokens_at_fraction,
 )
 
 THETA_ONLY_LABEL = "θ only"
@@ -115,8 +127,11 @@ def run_eval(a: argparse.Namespace) -> None:
         a.manifest, split=a.split, patch_len=P, context_patches=1,
         norm_stats_path=str(stats_path), preload=True, share_memory=False,
     )
-    N = n_patches_for(ds.n_time, P)
-    usable = N * P
+    # Uniform flagship (layout None, unchanged) or variable-length layout stored in the checkpoint.
+    layout = checkpoint_layout(lit, ds.n_time, a.amp_mode)
+    N = n_patches_for(ds.n_time, P) if layout is None else layout.n_tokens
+    edges = token_edges(layout, N, P)                     # edges[k] = samples covered by the first k tokens
+    usable = int(edges[-1])                               # uniform: N * P, as before
     n = min(a.n_waveforms, len(ds))
     if n < a.n_waveforms:
         print(f"WARNING: split {a.split!r} has only {len(ds)} rows (asked {a.n_waveforms})")
@@ -131,16 +146,20 @@ def run_eval(a: argparse.Namespace) -> None:
         t_grid = np.asarray(f["t"][:], dtype=np.float64)[:usable]
 
     # context patches per requested fraction; fraction <= 0 means theta-only (1 patch)
-    ctxs = [1 if fr <= 0 else max(1, int(round(fr * N))) for fr in a.fractions]
+    # (a layout counts the fraction in time, not in tokens: see tokens_at_fraction)
+    ctxs = [1 if fr <= 0 else max(1, tokens_at_fraction(fr, edges, layout is None)) for fr in a.fractions]
     w_frac = a.window_start if a.window_start is not None else max(a.fractions)
-    w0 = max(int(round(w_frac * N)), max(ctxs))           # window must be generated in every run
-    s_w = w0 * P
-    print(f"{N} patches x {P} samples; contexts {ctxs}; common window = patches "
+    w0 = max(tokens_at_fraction(w_frac, edges, layout is None), max(ctxs))   # generated in every run
+    s_w = int(edges[w0])
+    grid = f"{N} patches x {P} samples" if layout is None else f"{N} tokens over {usable} samples"
+    print(f"{grid}; contexts {ctxs}; common window = patches "
           f"[{w0}, {N}) = t in [{t_grid[s_w]:.0f}, {t_grid[-1]:.0f}] M")
     print(f"norm stats: {stats_path}  residual_scale={rscale}  n_steps={a.n_steps}  "
           f"mean_of={a.mean_of}  T={a.temperature}  seed={a.seed}  device={dev}")
 
     def reconstruct(feat: torch.Tensor, b: dict) -> torch.Tensor:
+        if layout is not None:                                  # the layout's own decoder, fp64
+            return layout.waveform(feat.double())
         return reconstruct_fp64(feat, b, rscale, P, amp_mode=a.amp_mode)
 
     loader = DataLoader(Subset(ds, range(n)), batch_size=a.batch_size,
@@ -173,7 +192,7 @@ def run_eval(a: argparse.Namespace) -> None:
                              temperature=a.temperature,
                              mean_of=a.mean_of)[:, 0]
                 h_pred = reconstruct(torch.cat([feat[:, :ctx], gen], dim=1), b)
-                s_g = ctx * P
+                s_g = int(edges[ctx])                               # first generated sample
 
                 w = mismatches(h_orig[:, s_w:], h_pred[:, s_w:])
                 w_tok = mismatches(h_tok[:, s_w:], h_pred[:, s_w:])
@@ -222,6 +241,8 @@ def run_eval(a: argparse.Namespace) -> None:
         norm_stats_values={k: np.load(stats_path)[k].tolist()
                            for k in ("log_a_mean", "log_a_std", "delta_phi_mean", "delta_phi_std")},
         residual_scale=rscale, patch_len=P, n_patches=N, dt_M=a_dt(t_grid),
+        patch_layout=(None if layout is None else [list(r) for r in layout.runs]),
+        n_samples=usable, window_samples=[s_w, usable],
         fractions=list(a.fractions), context_patches=ctxs,
         window_patches=[w0, N], window_t_M=[float(t_grid[s_w]), float(t_grid[-1])],
         n_steps=a.n_steps, mean_of=a.mean_of, temperature=a.temperature, seed=a.seed,

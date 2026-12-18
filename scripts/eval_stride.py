@@ -81,6 +81,10 @@ def main() -> None:
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
     N = n_patches_for(ds.n_time, P); usable = N * P
+    from paper_figs.protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, a.amp_mode)      # None = uniform flagship (path unchanged)
+    if layout is not None:                                 # variable-length layout stored in the checkpoint
+        N, usable = layout.n_tokens, layout.total
     row0 = a.first_row; row1 = min(len(ds), row0 + a.n_waveforms); bs = a.batch_size
     if row1 <= row0:
         raise SystemExit(f"no rows: split {a.split!r} has {len(ds)} waveforms, first row {row0}")
@@ -91,6 +95,8 @@ def main() -> None:
 
     def reconstruct(feat, b):
         feat = feat.double()
+        if layout is not None:                     # the layout's own decoder, as in training
+            return layout.waveform(feat)
         la_m = b["norm_log_a_mean"][:, :1].double(); la_s = b["norm_log_a_std"][:, :1].double()
         dp_m = b["norm_dphi_mean"][:, :1].double(); dp_s = b["norm_dphi_std"][:, :1].double()
         la = log_amp_per_sample(feat[..., 0] * la_s + la_m, P, a.amp_mode)

@@ -16,6 +16,9 @@ Each panel shows the median over waveforms, the 10-90 % band, and the median of
 the strongly aligned-spin group (chi_eff > 0.4). Summary curves are written to
 paper_figs/out/<out>.csv; key numbers are printed for the text.
 
+Works for both models: the token layout (uniform v1 or the v2 layout) is read
+from the checkpoint and decoded with its own decoder.
+
 Usage (repo root)::
 
     python paper_figs/fig_dephasing.py --checkpoint "$FT" \
@@ -85,6 +88,10 @@ def main() -> None:
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
     N = n_patches_for(ds.n_time, P); usable = N * P
+    from protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, amp_mode)      # None = uniform flagship (path unchanged)
+    if layout is not None:                                 # variable-length layout stored in the checkpoint
+        N, usable = layout.n_tokens, layout.total
     n_eval = min(int(meta.get("n_waveforms", len(ds))), len(ds))
     row0 = 1000 if a.rows == "headline" else 0
     row1 = n_eval if a.max_waveforms is None else min(n_eval, row0 + a.max_waveforms)
@@ -107,6 +114,8 @@ def main() -> None:
 
     def reconstruct(feat, b):
         feat = feat.double()
+        if layout is not None:                     # the layout's own decoder, as in training
+            return layout.waveform(feat)
         la_m = b["norm_log_a_mean"][:, :1].double(); la_s = b["norm_log_a_std"][:, :1].double()
         dp_m = b["norm_dphi_mean"][:, :1].double(); dp_s = b["norm_dphi_std"][:, :1].double()
         la = log_amp_per_sample(feat[..., 0] * la_s + la_m, P, amp_mode)
