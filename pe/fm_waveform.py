@@ -142,8 +142,17 @@ class FMSource:
             "norm_dphi_mean": ds.norm_stats["delta_phi_mean"],
             "norm_dphi_std": ds.norm_stats["delta_phi_std"],
         }
-        self.N = n_patches_for(ds.n_time, self.P)
-        self.n_use = self.N * self.P
+        # Variable-length layout (models/patch_layout.py): stored in the checkpoint with its
+        # statistics.  None = the uniform flagship layout, whose path below is unchanged.
+        self.layout = getattr(self.lit, "layout", None)
+        if self.layout is None:
+            self.N = n_patches_for(ds.n_time, self.P)
+            self.n_use = self.N * self.P
+        else:
+            self.N, self.n_use = self.layout.n_tokens, self.layout.total
+            if first_patch:
+                raise ValueError("this first-patch network was fitted for the uniform layout; "
+                                 "a layout model needs its own (first token = one coarse patch)")
         self.nr = NRSource(n_use=self.n_use, manifest=manifest)
         self.t_M = self.nr.t_M
         self.D = self.lit.model.feat_dim
@@ -175,6 +184,8 @@ class FMSource:
     # -- tokens -> h22, identical to the evaluation scripts ------------------- #
     def _reconstruct(self, feat, b):
         torch = self.torch
+        if self.layout is not None:                  # the layout's own decoder, as in training and evaluation
+            return self.layout.waveform(feat.double())
         from models.amp_interp import log_amp_per_sample
         P = self.P
         s_frac = torch.arange(P, device=self.dev, dtype=torch.float64) / P
