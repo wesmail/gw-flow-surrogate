@@ -17,6 +17,12 @@ with the reference (same decoding, same mismatch as scripts/eval_stride.py):
           phase shape); the other parts are true. -> which part carries the
           per-patch error.
 
+A second table shows WHERE along the waveform the phase error is made: the
+error of the phase advance, summed over the tokens of each time zone, in radians
+(teacher-forced and free-running).  The zones are the runs of a variable-length
+layout; a uniform (flagship) checkpoint is binned at the same times
+(--zone-edges), so the two kinds of model can be compared zone by zone.
+
 Reading the result:
   free  >> tf   the feedback (model reading its own outputs) is the limit;
                 training on own outputs can gain up to the factor free/tf.
@@ -72,6 +78,10 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--amp-mode", default="pchip", choices=("constant", "linear", "pchip"))
     ap.add_argument("--skip-free", action="store_true", help="do not run the (slow) free-running generation")
+    ap.add_argument("--zone-edges", type=int, nargs="*", default=[8960, 9888, 10096],
+                    help="samples where a new time zone starts (uniform checkpoints; layouts use their runs)")
+    ap.add_argument("--t-start", type=float, default=-5000.0, help="time of the first sample [M] (labels only)")
+    ap.add_argument("--dt", type=float, default=0.5, help="sample spacing [M] (labels only)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default="results/teacher_forced.csv")
     a = ap.parse_args()
@@ -89,6 +99,15 @@ def main() -> None:
         N, usable = layout.n_tokens, layout.total
         print("layout:", layout.describe())
     row0 = a.first_row; row1 = min(len(ds), row0 + a.n_waveforms); bs = a.batch_size
+
+    # Time zones for the per-zone phase table: zone index of every token, and the zone borders in samples.
+    if layout is None:
+        borders = [0, *[e for e in a.zone_edges if 0 < e < usable], usable]
+        zone_of = np.searchsorted(np.asarray(borders[1:-1]), np.arange(N) * P, side="right")
+    else:
+        borders = [*layout._smp0, layout.total]
+        zone_of = layout.run_of_token.cpu().numpy()
+    zones = [(z, torch.as_tensor(zone_of[1:] == z, device=dev)) for z in range(len(borders) - 1)]   # tokens 1..N-1
     if row1 <= row0:
         raise SystemExit(f"no rows: split {a.split!r} has {len(ds)} waveforms, first row {row0}")
     modes = [m for m in MODES if not (a.skip_free and m == "free")]
@@ -150,6 +169,23 @@ def main() -> None:
                                      temperature=a.temperature)
                 toks["free"] = torch.cat([feat[:, :1], gen.reshape(B, N - 1, D).to(feat.dtype)], dim=1)
 
+            # phase-advance error of every predicted token in radians, summed inside each time zone
+            if layout is None:
+                sig, mu = b["norm_dphi_std"][:, :1].double(), b["norm_dphi_mean"][:, :1].double()
+            else:
+                run = layout.run_of_token[1:N]
+                sig, mu = layout.dphi_std[run], layout.dphi_mean[run]
+            adv = true[..., 1].double() * sig + mu                              # true advance per token [rad]
+            err = {"tf": (pred[..., 1] - true[..., 1]).double() * sig}
+            if "free" in modes:
+                err["free"] = (toks["free"][:, 1:, 1] - true[..., 1]).double() * sig
+            zone_cols = {}
+            for z, mask in zones:
+                zone_cols[f"adv_z{z}"] = adv[:, mask].sum(1).cpu().numpy()
+                zone_cols[f"tf_std_z{z}"] = err["tf"][:, mask].std(1).cpu().numpy() if int(mask.sum()) > 1 else np.zeros(B)
+                for k, e in err.items():
+                    zone_cols[f"{k}_sum_z{z}"] = e[:, mask].sum(1).cpu().numpy()
+
             res = {}
             for m in modes:
                 hp = reconstruct(toks[m], b)
@@ -164,6 +200,7 @@ def main() -> None:
                 r = dict(idx=idx, q=th[j, 0], chi1z=th[j, 1], chi2z=th[j, 2])
                 for m in modes:
                     r[f"mm_{m}"] = res[m][0][j]; r[f"dphi_peak_{m}"] = res[m][1][j]
+                r.update({k: v[j] for k, v in zone_cols.items()})
                 rows.append(r)
             print(f"  {min(hi, row1) - row0}/{row1 - row0}")
 
@@ -196,6 +233,17 @@ def main() -> None:
     worst = max(part, key=part.get)
     print(f"  largest single part of the teacher-forced error: {LABEL[worst].strip()} "
           f"({part[worst]:.2e}; floor {fl:.2e})")
+
+    # where the phase error is made
+    print("\nphase-advance error by time zone [rad]: median of |sum over the zone's tokens| (median of the signed sum)")
+    head = f"{'zone [M from peak]':<22} {'tokens':>6} {'true advance':>13} {'teacher-forced':>22} {'scatter/token':>14}"
+    print(head + (f" {'free-running':>22}" if "free" in modes else ""))
+    for z, mask in zones:
+        t0, t1 = a.t_start + a.dt * borders[z], a.t_start + a.dt * borders[z + 1]
+        cell = lambda col: f"{d[col].abs().median():>10.4f} ({d[col].median():+.4f})"  # noqa: E731
+        line = (f"{f'{t0:.0f} .. {t1:.0f}':<22} {int(mask.sum()):>6} {d[f'adv_z{z}'].median():>13.1f} "
+                f"{cell(f'tf_sum_z{z}'):>22} {d[f'tf_std_z{z}'].median():>14.4f}")
+        print(line + (f" {cell(f'free_sum_z{z}'):>22}" if "free" in modes else ""))
     print("->", out)
 
 

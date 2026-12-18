@@ -77,6 +77,7 @@ class GWFlowSurrogateLit(LightningModule):
     dphi_weight: float = 1.0,       # loss weight of the phase-advance feature
     self_feed_prob: float = 0.0,    # share of context tokens replaced by own predictions (0 = off)
     self_feed_steps: int = 12,      # Euler steps for those predictions (use the inference value)
+    self_feed_scale: float = 1.0,   # exaggerate the fed-back error: true + scale * (prediction - true)
     # Patches of different length (models/patch_layout.py).  None = the uniform flagship
     # layout, whose code path is untouched.  Runs are [patch length, count] in time order;
     # every token still holds `patch_len` phase values.
@@ -228,9 +229,16 @@ class GWFlowSurrogateLit(LightningModule):
     cond = (z[:, :N - 1] + self.model.horizon_emb.weight[0]).reshape(-1, z.shape[-1])
     pred = self.model.head.sample(cond, D, int(self.hparams.self_feed_steps), 1.0)
     self.model.train(was_training)
+    pred = pred.view(B, N - 1, D).to(feat.dtype)
+    # A one-step prediction is closer to the truth than the tokens the model meets when it
+    # generates freely (there the errors of earlier tokens have already built up).  A scale > 1
+    # stretches the model's own error to that size, keeping its direction and pattern.
+    scale = float(getattr(self.hparams, "self_feed_scale", 1.0))
+    if scale != 1.0:
+      pred = feat[:, 1:] + scale * (pred - feat[:, 1:])
     use = torch.rand(B, N - 1, 1, device=feat.device) < prob
     out = feat.clone()
-    out[:, 1:] = torch.where(use, pred.view(B, N - 1, D).to(feat.dtype), feat[:, 1:])
+    out[:, 1:] = torch.where(use, pred, feat[:, 1:])
     return out
 
   def _flow_loss(self, batch: dict[str, torch.Tensor], stage: str) -> torch.Tensor:

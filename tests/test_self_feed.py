@@ -78,3 +78,15 @@ def test_validation_stays_teacher_forced_and_training_descends():
 def test_probability_is_checked():
     with pytest.raises(ValueError):
         GWFlowSurrogateLit(self_feed_prob=1.5, **KW)
+
+
+def test_scale_stretches_the_fed_back_error():
+    """self_feed_scale = 3: the context differs from the truth by 3x the model's own error."""
+    b = _batch()
+    one, three = _lit(self_feed_prob=1.0), _lit(self_feed_prob=1.0, self_feed_scale=3.0)
+    three.load_state_dict(one.state_dict())
+    torch.manual_seed(1); e1 = one._self_feed(b["token_features"], b["theta"], 1.0) - b["token_features"]
+    torch.manual_seed(1); e3 = three._self_feed(b["token_features"], b["theta"], 1.0) - b["token_features"]
+    assert one.hparams.self_feed_scale == 1.0                      # default: unchanged behaviour
+    assert torch.allclose(e3, 3 * e1, atol=1e-5) and e1.abs().max() > 0
+    assert torch.equal(e3[:, 0], torch.zeros_like(e3[:, 0]))       # first token still untouched
