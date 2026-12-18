@@ -5,11 +5,13 @@
 #                      --config configs/finetune_overrides.yaml \
 #                      --init_weights <last.ckpt of the flagship> \
 #                      --trainer.logger.init_args.name <run name> \
-#                      [--model.self_feed_prob 0.5] [--model.dphi_weight 100]
+#                      [--model.self_feed_prob 0.5 --model.self_feed_scale 4]
 #
 # Only two things change:
 #   1. a short schedule of its own: 5 epochs (5 x 7813 steps), 500 warm-up
-#      steps, then cosine from 1e-4 to 1e-5. The optimizer starts fresh.
+#      steps, then cosine from 3e-5 to 3e-6. The optimizer starts fresh.
+#      (A start at 1e-4 damaged the flagship: keep it gentle.)
+#      The v2 recipe runs 10 epochs: --trainer.max_steps 78130 --model.max_steps 78130.
 #   2. logs go to logs/finetune/<run name>/.
 # Run it ONCE WITHOUT any extra flag as the control: two trainings differ, so a
 # change only counts if it beats the control, not just the flagship.

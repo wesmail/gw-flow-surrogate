@@ -1,8 +1,10 @@
 # Cluster helpers for the data-scaling study
 
-**Single source of truth:** the main repository README section
-**[Reproducing the data-scaling law from scratch](../README.md#reproducing-the-data-scaling-law-from-scratch)**.
+Job scripts for generating the waveform pool and for the v1 data-scaling study.
+The commands are in the main README:
+[data generation](../README.md#3-data-generation) and
+[scaling study](../README.md#7-scaling-study).
 
-This directory only holds the job scripts and `env.sh`. Edit `env.sh` (and the
-`#SBATCH --partition` / `--account` lines in the `.sbatch` files) once for your
-site, then follow the commands in the main README.
+Edit `env.sh` (and the `#SBATCH --partition` / `--account` lines in the `.sbatch`
+files) once for your site.
+
