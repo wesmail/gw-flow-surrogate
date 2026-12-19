@@ -28,6 +28,7 @@ STAGE 1 (GPU, ~10 min for 1000 waveforms x 8 samples)::
 STAGE 2 (CPU, seconds)::
 
     python paper_figs/fig_calibration.py plot results/calibration_K12.csv
+    # paper: one column, include with \\includegraphics[width=\\linewidth]; --talk: wide, large fonts
 
 Figure: (a) spread vs true error per waveform, with Spearman rank correlation;
 (b) reliability: waveforms in spread deciles, median and p90 true error per bin.
@@ -49,6 +50,7 @@ sys.path.insert(0, str(_PKG))
 from style import C, apply_style, save  # noqa: E402
 
 FIG_W = 11.0     # all full-width paper figures share this width (fonts then match)
+COL_W = 3.25     # one revtex column is 3.375 in; with tick labels the saved file comes out ~3.37 in
 
 
 def run_eval(a: argparse.Namespace) -> None:
@@ -159,6 +161,13 @@ def run_eval(a: argparse.Namespace) -> None:
 
 
 def run_plot(a: argparse.Namespace) -> None:
+    """Draw the figure at the size it is printed, so the font sizes set here are the printed ones.
+
+    Paper (default): one journal column (``COL_W`` wide, ``\\includegraphics[width=\\linewidth]``),
+    the two panels stacked, 8 pt labels and 7 pt ticks and legends.  Drawing it 11 inch wide and
+    shrinking it into a column, as before, printed all text at about 3 pt.
+    Talk (``--talk``): the earlier wide layout with the larger talk fonts.
+    """
     from scipy.stats import spearmanr
 
     apply_style(talk=a.talk)
@@ -167,24 +176,34 @@ def run_plot(a: argparse.Namespace) -> None:
     d = pd.read_csv(a.csv)
     rho = spearmanr(d.spread, d.err_mean).statistic
     rho_dep = spearmanr(d.spread, d.err_deployed).statistic
-    fig, axes = plt.subplots(1, 2, figsize=(FIG_W, 4.2), constrained_layout=True)
+    if a.talk:
+        fig, axes = plt.subplots(1, 2, figsize=(FIG_W, 4.2), constrained_layout=True)
+        dot, ms = 9, 4
+    else:
+        plt.rcParams.update({"font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8,
+                             "legend.fontsize": 7, "xtick.labelsize": 7, "ytick.labelsize": 7})
+        fig, axes = plt.subplots(2, 1, figsize=(COL_W, 5.6), constrained_layout=True)
+        dot, ms = 4, 3
+    lab_u, lab_e = r"spread $\mathcal{U}$ (mismatch between samples)", r"error $\mathcal{E}$ (mismatch to truth)"
 
+    # ---- (a) one point per waveform ----------------------------------------
     ax = axes[0]
     hi = d.chi_eff > 0.4
-    ax.scatter(d.spread[~hi], d.err_mean[~hi], s=9, color=C["fm"], alpha=0.5, lw=0,
+    ax.scatter(d.spread[~hi], d.err_mean[~hi], s=dot, color=C["fm"], alpha=0.5, lw=0,
                label=r"$\chi_\mathrm{eff}\leq0.4$")
-    ax.scatter(d.spread[hi], d.err_mean[hi], s=9, color=C["accent"], alpha=0.6, lw=0,
-               label=r"$\chi_\mathrm{eff}>0.4$")
+    ax.scatter(d.spread[hi], d.err_mean[hi], s=dot, color=C["accent"], alpha=0.7, lw=0,
+               marker="^", label=r"$\chi_\mathrm{eff}>0.4$")
     lims = np.array([min(d.spread.min(), 2 * d.err_mean.min()) * 0.7,
                      max(d.spread.max(), 2 * d.err_mean.max()) * 1.4])
-    ax.plot(lims, lims / 2, ls=":", color=C["gray"], lw=1.2, label="error = spread / 2\n(no shared error)")
-    ax.axhline(1e-3, color=C["accent"], ls="--", lw=0.9)
+    ax.plot(lims, lims / 2, ls=":", color=C["gray"], lw=1.2, label=r"$\mathcal{E}=\mathcal{U}/2$")
+    ax.axhline(1e-3, color=C["accent"], ls="--", lw=0.9, label=r"target $10^{-3}$")
     ax.set_xscale("log"); ax.set_yscale("log"); ax.set_xlim(lims)
-    ax.set_xlabel("spread (mismatch between samples)")
-    ax.set_ylabel("true error (mismatch vs NRHybSur3dq8)")
-    ax.set_title(f"(a) spread vs error   (Spearman $\\rho$ = {rho:.2f})")
-    ax.legend(loc="upper left", fontsize="x-small", frameon=False)
+    ax.set_xlabel(lab_u); ax.set_ylabel(lab_e)
+    ax.text(0.97, 0.04, f"Spearman $\\rho$ = {rho:.2f}", transform=ax.transAxes, ha="right", va="bottom")
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False,
+              handletextpad=0.4, columnspacing=1.2, markerscale=2.0)
 
+    # ---- (b) waveforms in ten groups of equal size, sorted by spread --------
     ax = axes[1]
     s = d.sort_values("spread").reset_index(drop=True)
     edges = np.linspace(0, len(s), 11, dtype=int)
@@ -193,14 +212,18 @@ def run_plot(a: argparse.Namespace) -> None:
     y50 = [bb.err_mean.median() for bb in bins]
     y90 = [bb.err_mean.quantile(0.9) for bb in bins]
     ax.fill_between(x, y50, y90, color=C["band"], alpha=0.8, lw=0, label="median to p90")
-    ax.plot(x, y50, "o-", color=C["fm"], lw=1.8, ms=4, label="median true error")
-    ax.plot(x, x / 2, ls=":", color=C["gray"], lw=1.2, label="error = spread / 2")
-    ax.axhline(1e-3, color=C["accent"], ls="--", lw=0.9, label="target $10^{-3}$")
+    ax.plot(x, y50, "o-", color=C["fm"], lw=1.6, ms=ms, label="median")
+    ax.plot(x, x / 2, ls=":", color=C["gray"], lw=1.2, label=r"$\mathcal{E}=\mathcal{U}/2$")
+    ax.axhline(1e-3, color=C["accent"], ls="--", lw=0.9, label=r"target $10^{-3}$")
     ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlabel("spread (10 bins of equal size)")
-    ax.set_ylabel("true error")
-    ax.set_title("(b) reliability: error per spread bin")
-    ax.legend(loc="upper left", fontsize="x-small", frameon=False)
+    from matplotlib.ticker import NullFormatter
+    ax.xaxis.set_minor_formatter(NullFormatter())    
+    ax.set_xlabel(r"spread $\mathcal{U}$ (median of each group)"); ax.set_ylabel(lab_e)
+    ax.legend(loc="lower right", frameon=False, handletextpad=0.4)   # below E = U/2: no data there
+
+    for ax, letter in zip(axes, "ab"):                       # panel letters, outside the top-left corner
+        ax.text(-0.2 if not a.talk else -0.12, 1.02, f"({letter})", transform=ax.transAxes,
+                fontweight="bold", va="bottom", ha="left")
     save(fig, a.out)
 
     # ---- numbers for the text ---------------------------------------------
