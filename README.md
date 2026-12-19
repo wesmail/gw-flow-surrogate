@@ -415,7 +415,7 @@ not change the speed.
 ```bash
 GW_FAST_ROUTE=cudagraph python pe/time_fm.py --checkpoint <checkpoint> \
   --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --batches 1 64 1024 [--first-patch first_patch.pt]       # --first-patch: v1 only
+  --batches 1 64 1024 [--first-patch first_patch.pt]       # v1 or v2 network (must match the model)
 ```
 
 The first call of each batch size compiles (1 to 2.5 minutes) and prints many
@@ -431,6 +431,36 @@ python scripts/first_patch_tool.py eval --checkpoint "$FT" --first-patch first_p
   --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
   --n-waveforms 1000 --n-steps 12 --out results/first_patch_eval.csv
 ```
+
+v2 first-patch network: the same tool; it reads the layout from the checkpoint.
+The v2 first token is one 256-sample patch (128 M, from −5000 M), normalised with
+the first zone's statistics. The network stores the layout and those statistics
+and is refused by a model with another token format. It depends only on the data
+and the layout statistics, not on the model weights, so one network serves both
+v2 seeds (they share the statistics file).
+
+```bash
+M=models_release/layout82_v1.ckpt
+# 1. fit (minutes): first tokens of 20 000 training waveforms
+python scripts/first_patch_tool.py fit --checkpoint $M \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --n-train 20000 --out models_release/first_patch_82.pt
+# 2. decision test on the tuning rows: true vs learned first token, same noise
+python scripts/first_patch_tool.py eval --checkpoint $M --first-patch models_release/first_patch_82.pt \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --n-waveforms 1000 --n-steps 12 --out results/first_patch_82_eval.csv
+# 3. standalone Table 1 on the fresh set (if 2 passes)
+python paper_figs/fig_context_fraction.py eval --checkpoint $M --first-patch models_release/first_patch_82.pt \
+  --manifest data/fresh_test_s2026/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --split test --n-waveforms 5000 --fractions 0 \
+  --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
+  --out results/headline_82_fresh_learned.csv
+python scripts/headline_table.py results/headline_82_fresh_learned.csv --latex
+```
+
+The "true" column of step 2 is the headline evaluation itself: on rows 0–999 it
+reproduces `mm_pt_full` of `results/headline_82_avg79.csv` (same seed rule, same
+batches of 64). Check that first.
 
 The full speed–accuracy frontier (v1):
 
@@ -450,8 +480,9 @@ python paper_figs/fig_speed_frontier.py plot results/speed_model.csv \
 ## 9. Parameter estimation with ET (2L)
 
 Use the `igwn-py311` env (gwsurrogate + bilby + nessai + CUDA torch). The
-wrapper `pe/fm_waveform.py` accepts v1 and v2 checkpoints; for v2 the first token
-comes from NRHybSur3dq8 until its first-patch network exists. Every waveform uses
+wrapper `pe/fm_waveform.py` accepts v1 and v2 checkpoints; the first token comes
+from NRHybSur3dq8, or from the model's own first-patch network with `--first-patch`
+(v1 or v2, §8). Every waveform uses
 the same fixed noise draw, so the model is a deterministic function of $\theta$.
 The PE results in the paper are for v1.
 
@@ -475,7 +506,7 @@ python pe/check_wrapper.py --checkpoint "$FT" \
 # 2. smoke test (ln L at the truth, ms per likelihood)
 python pe/run_pe.py --model fm --snr 30 --test --checkpoint "$FT" \
   --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --asd asd/ET_HFLF_cryo_15km.txt            # add --first-patch first_patch.pt for v1
+  --asd asd/ET_HFLF_cryo_15km.txt            # add --first-patch <network of this model> (v1 or v2)
 
 # 3. all eight runs (ONLY=fm / ONLY=nr, SNRS="30 60", OUT=results/pe)
 bash pe/run_all_pe.sh
@@ -501,7 +532,7 @@ Each run writes `posterior.csv`, `summary.json` and the nessai state to
 | `scripts/headline_table.py` | Table 1 from an evaluation CSV, with bootstrap intervals (§6.1) |
 | `scripts/measure_dphi_bias.py` | systematic against random part of the per-patch phase-advance error (v1 only; refuses v2, use `eval_teacher_forced.py`) |
 | `scripts/eval_stride.py` | accuracy when several patches are drawn per transformer step (both models; it was worse for v1) |
-| `scripts/first_patch_tool.py` | fit and evaluate the first-patch network (v1 only; refuses v2 until it has its own) |
+| `scripts/first_patch_tool.py` | fit and evaluate the first-patch network (v1 and v2; the network must match the model's token format) |
 | `scripts/error_map_calibration.py` | error map with conformal bound (§6.3) |
 
 Example, representation floor for several layouts:
@@ -539,8 +570,8 @@ main.py               Lightning CLI (fit / validate / test; --init_weights for f
 
 - **Window.** The training window is 5000 M before merger. For a start at about
   5 Hz this means heavy detector-frame binaries (roughly ≳ 200–300 $M_\odot$).
-- **Start token.** v1 has a learned first patch; v2 still takes its first token
-  from NRHybSur3dq8.
+- **Start token.** v1 has a learned first patch. For v2 the code exists
+  (`first_patch_tool.py`, §8); its network and its accuracy cost are not yet measured.
 - **v2 rests on one run.** A repeat with another seed is pending.
 - **The free-running accuracy is set by a tiny systematic bias** in the predicted
   phase advance (about 0.06 % of the advance). The free-running mismatch of one

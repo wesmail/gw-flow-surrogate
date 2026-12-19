@@ -151,6 +151,15 @@ def run_eval(a: argparse.Namespace) -> None:
     w_frac = a.window_start if a.window_start is not None else max(a.fractions)
     w0 = max(tokens_at_fraction(w_frac, edges, layout is None), max(ctxs))   # generated in every run
     s_w = int(edges[w0])
+    # optional: learned first token (models/first_patch_net.py) instead of the true one = standalone model
+    first_net = None
+    if getattr(a, "first_patch", None):
+        if any(fr > 0 for fr in a.fractions):
+            raise SystemExit("--first-patch replaces the true first token: use it with --fractions 0 only")
+        from models.first_patch_net import check_first_patch, load_first_patch
+        first_net = load_first_patch(a.first_patch, dev)
+        check_first_patch(first_net, lit)
+        print(f"start token: learned, from {a.first_patch} (no reference waveform used for generation)")
     grid = f"{N} patches x {P} samples" if layout is None else f"{N} tokens over {usable} samples"
     print(f"{grid}; contexts {ctxs}; common window = patches "
           f"[{w0}, {N}) = t in [{t_grid[s_w]:.0f}, {t_grid[-1]:.0f}] M")
@@ -186,12 +195,13 @@ def run_eval(a: argparse.Namespace) -> None:
             for fr, ctx in zip(a.fractions, ctxs):
                 # common random numbers: same noise stream for every fraction
                 torch.manual_seed(a.seed + bi)
+                seed_feat = feat[:, :ctx] if first_net is None else first_net(b["theta"]).to(feat.dtype)
                 gen_fn = lit.model.generate_fast if getattr(a, "fast", False) else lit.model.generate
-                gen = gen_fn(feat[:, :ctx], b["theta"], N - ctx,
+                gen = gen_fn(seed_feat, b["theta"], N - ctx,
                              n_steps=a.n_steps, n_samples=1,
                              temperature=a.temperature,
                              mean_of=a.mean_of)[:, 0]
-                h_pred = reconstruct(torch.cat([feat[:, :ctx], gen], dim=1), b)
+                h_pred = reconstruct(torch.cat([seed_feat, gen], dim=1), b)
                 s_g = int(edges[ctx])                               # first generated sample
 
                 w = mismatches(h_orig[:, s_w:], h_pred[:, s_w:])
@@ -247,6 +257,8 @@ def run_eval(a: argparse.Namespace) -> None:
         window_patches=[w0, N], window_t_M=[float(t_grid[s_w]), float(t_grid[-1])],
         n_steps=a.n_steps, mean_of=a.mean_of, temperature=a.temperature, seed=a.seed,
         amp_mode=a.amp_mode,
+        first_patch=(None if first_net is None else str(a.first_patch)),
+        first_patch_sha256=(None if first_net is None else sha256_file(a.first_patch)),
         batch_size=a.batch_size, device=str(dev),
         gpu=(torch.cuda.get_device_name(0) if dev.type == "cuda" else None),
         torch=torch.__version__, inference_dtype="fp32 network, fp64 reconstruction/mismatch",
@@ -426,6 +438,9 @@ if __name__ == "__main__":
     e.add_argument("--override", action="store_true")
     e.add_argument("--fast", action="store_true",
                    help="opt-in generate_fast (static KV + capture); default off")
+    e.add_argument("--first-patch", default=None,
+                   help="first_patch.pt: learned first token instead of the true one "
+                        "(standalone model; --fractions 0 only)")
     p = sub.add_parser("plot")
     p.add_argument("csv")
     p.add_argument("--target", type=float, default=1e-3)

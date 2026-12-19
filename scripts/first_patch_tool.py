@@ -1,9 +1,17 @@
 #!/usr/bin/env python
 """Learn the first patch from theta, then check what it costs in accuracy.
 
-Generation starts from the first 16 M of the waveform. In the paper and in PE
-that patch is taken from NRHybSur3dq8, which (a) makes the surrogate depend on
-the reference model and (b) costs a full reference evaluation per likelihood.
+Generation starts from the first token of the waveform: 16 M (one 32-sample
+patch) for the uniform flagship, 128 M (one 256-sample patch) for a layout model
+such as the 82-token v2 model. In the paper and in PE that token is taken from
+NRHybSur3dq8, which (a) makes the surrogate depend on the reference model and
+(b) costs a full reference evaluation per likelihood.
+
+Both token formats work; the script reads the format from the checkpoint and
+the network remembers it (models/first_patch_net.check_first_patch). A layout
+network depends only on the data and the layout's statistics, not on the
+model's weights: one network serves every checkpoint trained with the same
+layout statistics (e.g. both v2 seeds).
 
     # 1. fit (minutes): reads the first patch of --n-train training waveforms
     python scripts/first_patch_tool.py fit --checkpoint "$FT" \\
@@ -35,7 +43,8 @@ from datasets.datamodule import _collate_batch  # noqa: E402
 from datasets.patchify import n_patches_for  # noqa: E402
 from datasets.waveform_dataset import WaveformPatchDataset  # noqa: E402
 from models.amp_interp import log_amp_per_sample  # noqa: E402
-from models.first_patch_net import FirstPatchNet, load_first_patch, save_first_patch  # noqa: E402
+from models.first_patch_net import (FirstPatchNet, check_first_patch, layout_key,  # noqa: E402
+                                    load_first_patch, save_first_patch)
 from models.lightning_module import GWFlowSurrogateLit  # noqa: E402
 
 
@@ -61,14 +70,17 @@ def _first_tokens(lit, manifest, norm_stats, split, n, dev, batch_size=256):
 def run_fit(a) -> None:
     dev = torch.device(a.device)
     lit = GWFlowSurrogateLit.load_from_checkpoint(a.checkpoint, map_location=dev).eval().to(dev)
-    from paper_figs.protocol_utils import require_uniform  # noqa: E402
-    require_uniform(lit, "first_patch_tool.py fit",
-                    "A layout model needs its own first-patch network (its first token is one 256-sample patch); "
-                    "not written yet.")
+    layout = getattr(lit, "layout", None)        # None = uniform flagship (path unchanged)
     rscale = float(lit.hparams.residual_scale)
     with torch.no_grad():
         xt, yt, (la_s, dp_s) = _first_tokens(lit, a.manifest, a.norm_stats, "train", a.n_train, dev)
         xv, yv, _ = _first_tokens(lit, a.manifest, a.norm_stats, "val", a.n_val, dev)
+    zone0 = None
+    if layout is not None:                         # the first token is normalised with zone 0's statistics
+        la_s, dp_s, rscale = float(layout.la_std[0]), float(layout.dphi_std[0]), float(layout.res_std[0])
+        zone0 = [float(layout.la_mean[0]), float(layout.la_std[0]), float(layout.dphi_mean[0]),
+                 float(layout.dphi_std[0]), float(layout.res_std[0])]
+        print("layout:", layout.describe(), f"| first token = {int(layout.lengths[0])} samples")
     D = yt.shape[1]
     print(f"{len(xt)} train / {len(xv)} validation first patches, {D} features each")
 
@@ -89,27 +101,30 @@ def run_fit(a) -> None:
     with torch.no_grad():
         e = (net(xv)[:, 0] - yv).double()
     P = D - 2
-    print("\nvalidation error of the learned first patch (rms):")
+    print("\nvalidation error of the learned first patch (rms, physical units):")
     print(f"  phase advance over the patch : {float(e[:, 1].pow(2).mean().sqrt()) * dp_s:.2e} rad")
     print(f"  log-amplitude                : {float(e[:, 0].pow(2).mean().sqrt()) * la_s:.2e}")
     print(f"  phase shape inside the patch : {float(e[:, 2:2 + P].pow(2).mean().sqrt()) * rscale:.2e} rad")
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    save_first_patch(net, a.out, n_train=len(xt), steps=a.steps, checkpoint=str(a.checkpoint))
+    save_first_patch(net, a.out, n_train=len(xt), steps=a.steps, checkpoint=str(a.checkpoint),
+                     layout=layout_key(lit), zone0_stats=zone0)
     print("->", a.out)
 
 
 def run_eval(a) -> None:
     dev = torch.device(a.device)
     lit = GWFlowSurrogateLit.load_from_checkpoint(a.checkpoint, map_location=dev).eval().to(dev)
-    from paper_figs.protocol_utils import require_uniform  # noqa: E402
-    require_uniform(lit, "first_patch_tool.py eval",
-                    "A layout model needs its own first-patch network (its first token is one 256-sample patch); "
-                    "not written yet.")
     net = load_first_patch(a.first_patch, dev)
+    check_first_patch(net, lit)
     P, rscale = int(lit.hparams.patch_len), float(lit.hparams.residual_scale)
     ds = WaveformPatchDataset(a.manifest, split=a.split, patch_len=P, context_patches=1,
                               norm_stats_path=a.norm_stats, preload=False)
-    N = n_patches_for(ds.n_time, P); usable = N * P
+    from paper_figs.protocol_utils import checkpoint_layout  # noqa: E402
+    layout = checkpoint_layout(lit, ds.n_time, a.amp_mode)   # None = uniform flagship (path unchanged)
+    if layout is None:
+        N = n_patches_for(ds.n_time, P); usable = N * P
+    else:
+        N, usable = layout.n_tokens, layout.total
     row0 = a.first_row; row1 = min(len(ds), row0 + a.n_waveforms); bs = a.batch_size
     if row1 <= row0:
         raise SystemExit(f"no rows: split {a.split!r} has {len(ds)} waveforms, first row {row0}")
@@ -117,6 +132,8 @@ def run_eval(a) -> None:
     s_frac = torch.arange(P, device=dev, dtype=torch.float64) / P
 
     def reconstruct(feat, b):
+        if layout is not None:                                # the layout's own decoder, fp64
+            return layout.waveform(feat.double())
         feat = feat.double()
         la_m = b["norm_log_a_mean"][:, :1].double(); la_s = b["norm_log_a_std"][:, :1].double()
         dp_m = b["norm_dphi_mean"][:, :1].double(); dp_s = b["norm_dphi_std"][:, :1].double()

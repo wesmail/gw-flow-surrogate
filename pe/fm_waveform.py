@@ -6,7 +6,9 @@ One pipeline, two sources of h22(t) in geometric units on the TRAINING grid
   NRSource  NRHybSur3dq8 through the project's own data_generation.evaluate_waveform
             (identical conventions to the training data)
   FMSource  our model, theta-only, frozen protocol (12 steps, 1 sample, PCHIP amplitude);
-            start token = the first true patch, from NRSource (the paper states this)
+            start token = the first true patch, from NRSource (the paper states this),
+            or, with first_patch=..., from the learned first-patch network (no NRHybSur3dq8
+            call at all; works for the uniform and the layout models)
 
 Both then go through the SAME conversion (to_frequency_domain):
   geometric units -> seconds and strain at distance d_L -> (2,+-2) modes combined into
@@ -150,9 +152,6 @@ class FMSource:
             self.n_use = self.N * self.P
         else:
             self.N, self.n_use = self.layout.n_tokens, self.layout.total
-            if first_patch:
-                raise ValueError("this first-patch network was fitted for the uniform layout; "
-                                 "a layout model needs its own (first token = one coarse patch)")
         self.nr = NRSource(n_use=self.n_use, manifest=manifest)
         self.t_M = self.nr.t_M
         self.D = self.lit.model.feat_dim
@@ -164,8 +163,9 @@ class FMSource:
         # optional: first patch from a small network instead of NRHybSur3dq8 (standalone model)
         self.first_net = None
         if first_patch:
-            from models.first_patch_net import load_first_patch
+            from models.first_patch_net import check_first_patch, load_first_patch
             self.first_net = load_first_patch(first_patch, self.dev)
+            check_first_patch(self.first_net, self.lit)     # uniform net with uniform model, layout with layout
 
     # -- the first true patch, as normalised token features ------------------ #
     def _batch_from_records(self, recs, theta):

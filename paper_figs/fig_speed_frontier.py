@@ -96,11 +96,17 @@ def run_time(a: argparse.Namespace) -> None:
     norm = {k: b[k].repeat(reps, 1)[:Bmax].contiguous()
             for k in ("norm_log_a_mean", "norm_log_a_std", "norm_dphi_mean", "norm_dphi_std")}
     s_frac = torch.arange(P, device=dev, dtype=torch.float64) / P
+    first_net = None
+    if a.first_patch:                                       # learned first token: its cost is timed too
+        from models.first_patch_net import check_first_patch, load_first_patch
+        first_net = load_first_patch(a.first_patch, dev)
+        check_first_patch(first_net, lit)
 
     def theta_to_h(Bn: int, n_steps: int) -> np.ndarray:
-        gen = lit.model.generate(first[:Bn], theta[:Bn], N - 1, n_steps=n_steps, n_samples=1,
+        f0 = first[:Bn] if first_net is None else first_net(theta[:Bn]).to(first.dtype)
+        gen = lit.model.generate(f0, theta[:Bn], N - 1, n_steps=n_steps, n_samples=1,
                                  temperature=1.0, mean_of=1)[:, 0]
-        feat = torch.cat([first[:Bn], gen], dim=1).double()
+        feat = torch.cat([f0, gen], dim=1).double()
         if layout is not None:                              # the layout's own decoder (timed as well)
             return layout.waveform(feat).cpu().numpy()
         la = log_amp_per_sample(feat[..., 0] * norm["norm_log_a_std"][:Bn, :1].double()
@@ -112,7 +118,8 @@ def run_time(a: argparse.Namespace) -> None:
         return (torch.exp(la) * torch.exp(-1j * ph)).cpu().numpy()     # waveform on the host
 
     gpu = torch.cuda.get_device_name(0) if cuda else "cpu"
-    print(f"device {gpu}; {N} tokens; timing theta -> h(t) on host; amp={a.amp_mode}")
+    print(f"device {gpu}; {N} tokens; timing theta -> h(t) on host; amp={a.amp_mode}; first token "
+          + ("learned (timed)" if first_net is not None else "true (given, not timed)"))
     rows = []
     with torch.inference_mode():
         for n_steps in a.steps:
@@ -345,6 +352,7 @@ if __name__ == "__main__":
     t.add_argument("--max-seconds", type=float, default=30.0,
                    help="stop timing a setting after this long (at least --min-calls calls are always made)")
     t.add_argument("--device", default=None)
+    t.add_argument("--first-patch", default=None, help="first_patch.pt: time the learned first token as well")
     t.add_argument("--out", default="results/speed_model.csv")
     r = sub.add_parser("ref")
     r.add_argument("--manifest", required=True, help="to read the same time grid")
