@@ -1,0 +1,27 @@
+# Tiny CPU model for cluster/smoke_scaling_v2.sh (loaded LAST: overrides trainer, model size, layout).
+trainer:
+  accelerator: cpu
+  precision: 32-true
+  val_check_interval: 2
+  limit_val_batches: 1
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        every_n_train_steps: 2
+        save_top_k: -1
+        save_last: true
+        filename: "{step:06d}"
+model:
+  d_model: 32
+  n_layers: 2
+  n_heads: 2
+  n_kv_heads: 1
+  head_width: 32
+  head_depth: 1
+  patch_layout: [[64, 4], [32, 8], [16, 4], [32, 2]]
+  warmup_steps: 1
+  rollout_n_waveforms: 2
+  rollout_mean_of: 1
+data:
+  batch_size: 4
+  num_workers: 0

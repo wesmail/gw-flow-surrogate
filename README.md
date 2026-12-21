@@ -387,10 +387,36 @@ python scripts/make_scaling_summary.py --glob 'results/scaling/N*_seed*.csv' \
 so the last file is exactly the end of the schedule. Each job evaluates rows 0–999
 with the frozen protocol.
 
-**v2: to be redone.** The study will be repeated with the full v2 recipe of §4
-(main training, self-feed fine-tune, weight averaging) at every size, with at
-least three seeds per size. The cluster scripts above still run the v1 recipe.
-One full v2 run takes about 6 hours on the laptop GPU.
+**v2 (full recipe of §4 at every size).** Same sizes and the same frozen
+statistics (`norm_stats.npz` and `layout82_stats.npz` of the full pool) for every
+N. Per size: one main run (seed 42, as the laptop 1M run), then three self-feed
+fine-tunes from it (seeds 1, 2, 3), each averaged and evaluated on rows 0–999.
+The seed spread of v2 comes from the fine-tune (two fine-tunes of one main run
+differ 3.4×), so three fine-tune seeds measure the known noise; the main-run noise
+is not measured.
+
+Checkpoints are saved by step (every 7813 steps = one 1M epoch), never by epoch:
+at N = 16k an epoch is 125 steps. "Epochs 7–9" of the 1M fine-tune are steps
+62 504, 70 317 and 78 130, and those are averaged at every N.
+
+```bash
+# on the cluster, once: the layout statistics of the full pool (copy of the laptop file)
+sha256sum "$POOL/layout82_stats.npz"            # must equal the laptop's data/n1000k/layout82_stats.npz
+bash cluster/smoke_scaling_v2.sh                # CPU, about 1 minute: both stages + resume
+DRY=1 SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh     # print the plan
+SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh           # 5 sizes x (main + 3 fine-tunes)
+# 1M: copy the laptop main run to logs/scaling_v2/N1000000/main/checkpoints/step=320333.ckpt, then
+SIZES=1000000 FT_SEEDS=3 SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh
+python scripts/make_scaling_summary.py --glob 'results/scaling_v2/N*_seed*.csv' \
+  --out results/paper/scaling_summary_v2.csv
+```
+
+The fine-tunes wait for their main run (`--dependency=afterok`), so the whole grid
+is queued at once. Jobs are safe to resubmit: finished parts are skipped and a
+killed run resumes from `last.ckpt`. Keep `num_workers: 0`: the shard plan and the
+prefetch thread live in the main process (each worker would decode the same shard).
+Cost: about 4.4 GPU hours per main run and 1.6 h per fine-tune
+(laptop 4090 numbers).
 
 ---
 
