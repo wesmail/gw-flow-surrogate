@@ -20,16 +20,24 @@ e.g. the 5000-waveform headline CSV. No GPU, no model, seconds.
 
     python scripts/error_map_calibration.py --csv results/headline_K12_M1.csv \\
         --n-cal 1000 --out results/error_map.csv
+
+The CSV stays at --out. The figure is written as PDF and PNG to paper_figs/out/,
+named after the CSV stem unless --fig-out is given.
 """
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
+
+_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT / "paper_figs"))
+from style import apply_style, save  # noqa: E402
 
 
 def features(d: pd.DataFrame) -> np.ndarray:
@@ -65,6 +73,8 @@ def main() -> None:
     ap.add_argument("--target", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="results/error_map.csv")
+    ap.add_argument("--fig-out", default=None,
+                    help="figure stem in paper_figs/out/ (default: stem of --out)")
     a = ap.parse_args()
 
     d = pd.read_csv(a.csv)
@@ -126,6 +136,7 @@ def main() -> None:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
+        apply_style()
         fig, ax = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
         lim = [10 ** min(pred.min(), yt.min()) * 0.7, 10 ** max(bound.max(), yt.max()) * 1.4]
         ax[0].scatter(10 ** pred, 10 ** yt, s=5, alpha=0.4, lw=0)
@@ -144,8 +155,7 @@ def main() -> None:
         ax[1].set(xscale="log", yscale="log", xlabel="predicted mismatch (10 bins of equal size)",
                   ylabel="actual mismatch", title="(b) reliability")
         ax[1].legend(frameon=False, fontsize="small")
-        fig.savefig(Path(a.out).with_suffix(".png"), dpi=150)
-        print("figure ->", Path(a.out).with_suffix(".png"))
+        save(fig, a.fig_out or Path(a.out).stem)
     except Exception as exc:
         print("plot skipped:", exc)
 

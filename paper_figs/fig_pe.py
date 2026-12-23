@@ -169,10 +169,6 @@ def main() -> None:
         ax[0].plot(S, np.abs(shift[k]), marker=mk, lw=1.0, ms=5, label=LABELS[k])
     ax[0].axhline(1.0, color=C["gray"], lw=0.8, ls=":")
     ax[0].text(S[-1], 0.93, r"one reference $\sigma$", color=C["gray"], fontsize="x-small", va="top", ha="right")
-    if len(S) > 1:                                             # guide: shift proportional to SNR
-        allsh = np.array([np.abs(shift[k]) for k in PARAMS])
-        c = np.median(allsh.max(0) / S)
-        ax[0].plot(S, c * S, color="k", lw=0.7, ls="--", label=r"$\propto$ SNR")
     ax[0].set_xscale("log"); ax[0].set_yscale("log")
     from matplotlib.ticker import NullLocator
     ax[0].xaxis.set_minor_locator(NullLocator())
@@ -182,10 +178,26 @@ def main() -> None:
     ax[0].legend(fontsize="x-small", ncol=2, frameon=False)
     ax[0].set_title("(a) shift of our posterior", loc="left", fontsize="medium")
 
-    ax[1].plot(rho2, np.maximum(dlnl, 1e-3), "o-", color=C["fm"], lw=1.2,
+    dlnl = np.asarray(dlnl, dtype=float)
+    dlnz = np.asarray(dlnz, dtype=float)
+    y_lnl = np.maximum(dlnl, 1e-3)
+    y_lnb = np.maximum(dlnz, 1e-3)
+    ax[1].plot(rho2, y_lnl, "-", color=C["fm"], lw=1.2,
                label=r"$\Delta\ln\mathcal{L}_{\max}$ (best fit, ref $-$ ours)")
-    ax[1].plot(rho2, np.maximum(dlnz, 1e-3), "s--", color=C["accent"], lw=1.0, mfc="none",
+    ax[1].plot(rho2, y_lnb, "--", color=C["accent"], lw=1.0,
                label=r"$\ln\mathcal{B}$ (ref vs ours)")
+    ok_l, clip_l = dlnl >= 1e-3, dlnl < 1e-3
+    ok_b, clip_b = dlnz >= 1e-3, dlnz < 1e-3
+    if ok_l.any():
+        ax[1].plot(rho2[ok_l], y_lnl[ok_l], "o", color=C["fm"], ms=5, lw=0)
+    if ok_b.any():
+        ax[1].plot(rho2[ok_b], y_lnb[ok_b], "s", color=C["accent"], ms=5, lw=0, mfc="none")
+    if clip_l.any():
+        ax[1].plot(rho2[clip_l], y_lnl[clip_l], "v", color=C["fm"], ms=6, lw=0, mfc="none")
+    if clip_b.any():
+        ax[1].plot(rho2[clip_b], y_lnb[clip_b], "v", color=C["accent"], ms=6, lw=0, mfc="none")
+    if clip_l.any() or clip_b.any():
+        ax[1].plot([], [], "v", color="k", ms=6, lw=0, mfc="none", label=r"$\leq 10^{-3}$ (clipped)")
     if mm:
         xx = np.geomspace(rho2.min() * 0.7, rho2.max() * 1.4, 50)
         ax[1].plot(xx, xx * mm, color="k", lw=0.8, ls=":", label=rf"$\rho^2\,\mathrm{{mm}}_{{\rm ET}}$, mm $={mm:.1e}$")

@@ -14,6 +14,7 @@ Usage (repo root, GPU, environment with gwsurrogate + bilby + lalsuite)::
         --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
         --asd asd/ET_15km_HFLF_cryo.txt --out results/pe_check.json
 
+--first-patch: use the learned first token, as the PE runs did (ρ* then belongs to that model).
 --asd: the 2L (15 km) curve of the ET design study; without it, bilby's ET-D curve.
 
 LAL check A (bilby ``NRHybSur3dq8``) needs the *lalsuite* surrogate data file on
@@ -91,6 +92,8 @@ def main() -> None:
     ap.add_argument("--f-min", type=float, default=5.0)
     ap.add_argument("--batch", type=int, default=1024, help="batch size for the timing check")
     ap.add_argument("--skip-lal", action="store_true")
+    ap.add_argument("--first-patch", default=None,
+                    help="first_patch.pt: learned first token, as in the PE runs (else the true one)")
     ap.add_argument("--out", default="results/pe_check.json")
     a = ap.parse_args()
     warnings.filterwarnings("ignore")
@@ -101,7 +104,8 @@ def main() -> None:
     res = dict(binary=dict(m1=a.m1, m2=a.m2, chi1=a.chi1, chi2=a.chi2, theta_jn=a.theta_jn),
                asd=a.asd or "ET-D (bilby)", f_min=a.f_min)
 
-    fm = FMSource(a.checkpoint, a.manifest, a.norm_stats)
+    fm = FMSource(a.checkpoint, a.manifest, a.norm_stats, first_patch=a.first_patch)
+    res["first_patch"] = a.first_patch or "true first token (NRHybSur3dq8)"
     nr = fm.nr
     f_start = abs(np.gradient(np.unwrap(-np.angle(nr.h22(q, a.chi1, a.chi2)[0])), nr.t_M)[0]) / (2 * np.pi) / (M * MTSUN_SI)
     res["f_start_Hz"] = f_start

@@ -183,6 +183,7 @@ def _worker_call(th):
 
 def run_ref(a: argparse.Namespace) -> None:
     import os
+    from pathlib import Path
     if a.processes > 1:                      # throughput with several CPU workers in parallel
         import multiprocessing as mp
         t = time_grid(a.manifest); t = t[t <= 134.0]
@@ -264,7 +265,7 @@ def run_plot(a: argparse.Namespace) -> None:
     # (a) time per waveform vs batch size, frozen steps
     f = tm[tm.n_steps == a.frozen_steps].sort_values("batch")
     ax[0].plot(f.batch, f.ms_per_waveform, "o-", color=C["fm"], lw=1.8, ms=5,
-               label=f"flow-matching surrogate ({a.frozen_steps} steps, GPU)")
+               label=f"our model ({a.frozen_steps} steps, GPU)")
     if ref:
         ax[0].axhline(ref["ms_per_waveform"], color=C["gray"], ls="-.", lw=1.3,
                       label=f"NRHybSur3dq8 (one CPU core)")
@@ -293,14 +294,24 @@ def run_plot(a: argparse.Namespace) -> None:
         ax[1].fill_between(g.ms_per_waveform, g["median"], g.p90, color=C["band"], alpha=0.8, lw=0,
                            label="median to p90")
         ax[1].plot(g.ms_per_waveform, g["median"], "o-", color=C["fm"], lw=1.8, ms=5, label="median")
-        for _, r in g.iterrows():
+        # v2 times sit close together, so stagger the step labels instead of stacking them
+        for i, (_, r) in enumerate(g.iterrows()):
+            dy = 8 if i % 2 == 0 else -14
             ax[1].annotate(f"{int(r.n_steps)}", (r.ms_per_waveform, r["median"]),
-                           textcoords="offset points", xytext=(0, -12), ha="center", fontsize=8,
+                           textcoords="offset points", xytext=(0, dy), ha="center", fontsize=8,
                            color=C["accent"] if r.n_steps == a.frozen_steps else "k")
-        if ref:
+        xmin, xmax = float(g.ms_per_waveform.min()), float(g.ms_per_waveform.max())
+        # a tight cluster (v2 at large batch) is unreadable on a log axis set by the reference line
+        tight = xmax / max(xmin, 1e-12) < 4
+        if ref and (not tight or xmin / 1.3 <= ref["ms_per_waveform"] <= xmax * 1.3):
             ax[1].axvline(ref["ms_per_waveform"], color=C["gray"], ls="-.", lw=1.3)
         ax[1].axhline(1e-3, color=C["accent"], ls="--", lw=0.9, label="target $10^{-3}$")
-        ax[1].set_xscale("log"); ax[1].set_yscale("log")
+        if tight:
+            pad = 0.18 * (xmax - xmin + 0.05)
+            ax[1].set_xlim(xmin - pad, xmax + pad)
+        else:
+            ax[1].set_xscale("log")
+        ax[1].set_yscale("log")
         ax[1].set_xlabel(f"time per waveform [ms]  (batch {a.frontier_batch})")
         ax[1].set_ylabel("mismatch (full waveform)")
         ax[1].set_title("(b) speed and accuracy (numbers: steps per patch)")

@@ -31,6 +31,9 @@ def _median_frac(df: pd.DataFrame, col: str = "mm_pt_full", thr: float = 1e-3) -
     }
     if "floor_pt_full" in df.columns:
         out["floor_pt_full_median"] = float(np.median(df["floor_pt_full"].to_numpy(float)))
+    elif "floor_pt_window" in df.columns:
+        # v2 eval CSVs store the representation floor on the scored window
+        out["floor_pt_window_median"] = float(np.median(df["floor_pt_window"].to_numpy(float)))
     if "chi_eff" in df.columns:
         m = df["chi_eff"].to_numpy(float) > 0.4
         if m.any():
@@ -87,6 +90,8 @@ def main() -> None:
         }
         if "floor_pt_full_median" in g.columns:
             row["floor_pt_full_median"] = float(g["floor_pt_full_median"].median())
+        elif "floor_pt_window_median" in g.columns:
+            row["floor_pt_window_median"] = float(g["floor_pt_window_median"].median())
         for c in g.columns:
             if c.startswith("frac_lt_"):
                 row[c] = float(g[c].mean())

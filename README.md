@@ -1,192 +1,179 @@
-# gw-flow-surrogate
+# Gravitational-wave surrogate
 
-Autoregressive flow-matching surrogate for **NRHybSur3dq8** (2,2)-mode aligned-spin
-binary black hole waveforms.
+This repository trains a neural surrogate for the (2,2) mode of aligned-spin binary black-hole waveforms. The reference waveforms come from NRHybSur3dq8. The model reads the source parameters \(\theta = (q, \chi_{1z}, \chi_{2z})\) and generates the waveform one token at a time.
 
-Two models live in this repository:
+The current model, called v2 below, uses 82 tokens. An earlier model, v1, used 320 equal patches. Both are trained and evaluated with the commands in this file.
 
-| | **v2: 82-token model** (branch `dev`) | **v1: paper flagship** (tag `paper-v1`) |
-|---|---|---|
-| Tokens per waveform | 82, of three lengths (coarse inspiral, fine merger) | 320, all 32 samples long |
-| Training | flagship recipe + self-feed fine-tune + weight averaging | flagship recipe |
-| Free-running mismatch, 4000 held-out waveforms: median | **5.0 × 10⁻⁵** | 3.25 × 10⁻⁴ |
-| p90 / p99 | 2.4 × 10⁻⁴ / 5.7 × 10⁻⁴ | 7.35 × 10⁻⁴ / 1.36 × 10⁻³ |
-| Waveforms above 10⁻³ | 8 of 4000 (0.2 %) | 136 of 4000 (3.4 %) |
-| Representation floor (true tokens) | 3.0 × 10⁻⁶ | 4.5 × 10⁻⁵ |
-| Network time per waveform, batch 1024, RTX 4090 Laptop | about 1 ms (see [§8](#8-speed)) | 6.0 ms |
+Follow the sections in order. Every command is run from the repository root. The waveform pool, the checkpoints, and the result files are produced by these commands. Git does not store them.
 
-Status of v2 (December 2026): **one** trained model. A repeat with another seed is
-pending, and so are its first-patch network, the Euler-step scan, the error map,
-parameter estimation and the scaling study. The submitted paper describes **v1**.
+## What you need
 
-## Table of contents
+- A Linux machine with a CUDA GPU for training, evaluation, and the figures.
+- Python 3.11 or newer.
+- About 170 GB of disk for the full waveform pool.
+- For parameter estimation only: bilby, nessai, LALSuite, and the LAL surrogate data file.
 
-1. [What this is](#1-what-this-is)
-2. [Installation](#2-installation)
-3. [Data generation](#3-data-generation)
-4. [Training the v2 model (82 tokens)](#4-training-the-v2-model-82-tokens)
-5. [Training the v1 flagship (320 tokens)](#5-training-the-v1-flagship-320-tokens)
-6. [Evaluation](#6-evaluation)
-7. [Scaling study](#7-scaling-study)
-8. [Speed](#8-speed)
-9. [Parameter estimation with ET (2L)](#9-parameter-estimation-with-et-2l)
-10. [Diagnostic scripts](#10-diagnostic-scripts)
-11. [Repository layout](#11-repository-layout)
-12. [Known limitations and lessons](#12-known-limitations-and-lessons)
-13. [Citation / acknowledgements](#13-citation--acknowledgements)
+Two Python environments are used:
 
----
+| Environment | Used for |
+|---|---|
+| training environment | generation, training, evaluation, figures |
+| PE environment | parameter estimation (`gwsurrogate`, bilby, nessai, LALSuite, CUDA PyTorch) |
 
-## 1. What this is
-
-The surrogate models the (2,2) mode of quasi-circular, spin-aligned binary black
-hole waveforms from NRHybSur3dq8. The parameters are $\theta = (q,\chi_{1z},\chi_{2z})$
-in the box $q\in[1,8]$, $|\chi_{iz}|\le 0.8$.
-
-Each waveform on a fixed grid ($t/M \in [-5000,\,130]$, $\mathrm{d}t = 0.5\,M$)
-is written as log-amplitude and phase, cut into patches, and every patch becomes
-one token of 34 numbers: the mean log-amplitude, the phase advance over the patch,
-and 32 phase values relative to a straight line. A decoder-only transformer
-(about 3.1 M parameters) reads the tokens so far and $\theta$, and a
-**flow-matching head** draws the next token (12 Euler steps). Generation starts
-from the first token and produces the rest one after another.
-
-**v1** cuts the waveform into 320 equal patches of 32 samples (16 M).
-
-**v2** uses patches of different length (`models/patch_layout.py`):
-
-| Zone | Time from peak | Patches | Patch length |
-|---|---|---|---|
-| Inspiral | −5000 M to −520 M | 35 | 256 samples (128 M) |
-| Late inspiral | −520 M to −56 M | 29 | 32 samples |
-| Merger | −56 M to +48 M | 13 | 16 samples |
-| Ringdown | +48 M to +128 M | 5 | 32 samples |
-
-Every token still holds 32 phase values, so the network is unchanged. A coarse
-patch stores them at a wider spacing and the decoder interpolates with a cubic
-spline. This cuts the steps per waveform from 320 to 82, and the finer merger
-patches lower the error of the representation itself from 4.5 × 10⁻⁵ to
-3.0 × 10⁻⁶.
-
----
-
-## 2. Installation
-
-Two environments are used.
-
-| Env | Role |
-|-----|------|
-| `pytorch` | Training, evaluation, paper figures (CUDA PyTorch + Lightning, SciPy, PyYAML). |
-| `igwn-py311` | Data generation and PE: `gwsurrogate`, LALSuite, bilby, nessai. For GPU PE this env also needs a CUDA-capable PyTorch. |
-
-From the repo root:
+## 1. Install
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-# plus a CUDA build of torch matching your driver
-
+pip install pytest
 python -c "import torch; print(torch.cuda.is_available())"
 pytest -q tests
 ```
 
-**External data (not in git)**
+`requirements.txt` does not pin a CUDA build of PyTorch. Install the CUDA build that matches the driver before training.
 
-- **NRHybSur3dq8 (gwsurrogate).** Downloaded once with
-  `python scripts/gen_shard.py download`. Loading the surrogate does not
-  re-download if the `.h5` file is present.
-- **LAL waveform data** (for wrapper check A against bilby's LAL `NRHybSur3dq8`).
-  Zenodo record [14999310](https://zenodo.org/records/14999310), file
-  `NRHybSur3dq8_lal_v1.0.h5` (MD5 `5ffba6443e3508f0f79f70b5d64eaf60`). Keep it
-  outside the repo and `export LAL_DATA_PATH=/path/to/lal_data_dir`.
-- **ET noise curves.** Official CoBA HFLF-cryo ASDs; download commands and
-  SHA-256 sums are in [`asd/README.md`](asd/README.md).
-
----
-
-## 3. Data generation
-
-Waveforms come from NRHybSur3dq8 on the grid above, modes `(2,2)`. Train and
-validation use a scrambled Sobol sequence in the box; test is uniform in the box;
-OOD is outside it. Outputs are HDF5 shards plus a Parquet manifest.
-
-The pool `data/n1000k/` has **1 000 000** train, **100 000** validation,
-**5000** test and **500** OOD waveforms in **64** shards (about 180 GB), seed **42**.
-
-### Laptop (one process)
+Download the NRHybSur3dq8 data file once:
 
 ```bash
 python scripts/gen_shard.py download
+```
+
+The Einstein Telescope noise curves are described in [`asd/README.md`](asd/README.md). The parameter-estimation runs use `asd/ET_HFLF_cryo_15km.txt`.
+
+For the LAL check in parameter estimation, download `NRHybSur3dq8_lal_v1.0.h5` from [Zenodo record 14999310](https://zenodo.org/records/14999310) and set:
+
+```bash
+export LAL_DATA_PATH=/path/to/lal_data_dir
+```
+
+## 2. Generate the waveform pool
+
+The pool has four parts, all on the same time grid, \(t/M\) from \(-5000\) to \(130\) with spacing \(0.5\,M\):
+
+| Split | Count | Parameters |
+|---|---:|---|
+| train | 1,000,000 | scrambled Sobol sequence in \(q \in [1, 8]\), \(\lvert\chi_{iz}\rvert \le 0.8\) |
+| validation | 100,000 | the next points of the same Sobol sequence |
+| test | 5,000 | independent uniform draws in the same box |
+| OOD | 500 | \(q \in [8, 10]\), \(\lvert\chi_{iz}\rvert \in [0.8, 0.9]\) |
+
+The test waveforms are written into the same shards as the training waveforms. What is separate is the parameter draw.
+
+### One machine
+
+```bash
 python -m data_generation.cli generate \
   --output-dir data/n1000k \
   --n-train 1000000 --n-test 5000 --n-ood 500 \
   --n-files 64 --val-fraction 0.1 --seed 42
 ```
 
-This takes many CPU-days for the full pool; use the cluster path for production.
+This writes HDF5 shards, `data/n1000k/manifest.parquet`, and `data/n1000k/norm_stats.json`. Training reads `norm_stats.npz`, so write that file once from every training waveform:
+
+```bash
+python - <<'PY'
+from datasets.waveform_dataset import compute_norm_stats
+compute_norm_stats("data/n1000k/manifest.parquet", "data/n1000k/norm_stats.npz",
+                   patch_len=32, max_samples=0)
+PY
+```
+
+Keep this `norm_stats.npz`. Later runs reuse it.
+
+The full pool takes many CPU-days on one machine. Use the cluster path for the production pool.
 
 ### Cluster
 
-Edit `cluster/env.sh` and the `#SBATCH --partition` / `--account` lines, and put a
-reference manifest and the frozen `norm_stats.npz` under `data/ref/`:
+Edit `cluster/env.sh` and the `#SBATCH` lines in `cluster/gen_pool.sbatch`. Copy the laptop files to:
+
+- `data/ref/n1000k_manifest.parquet`
+- `data/ref/norm_stats.npz`
 
 ```bash
 python scripts/gen_shard.py plan \
   --infer-from data/ref/n1000k_manifest.parquet \
-  --reference  data/ref/n1000k_manifest.parquet      # expect: PLAN MATCHES THE REFERENCE
-sbatch --array=0-63 cluster/gen_pool.sbatch          # re-submitting skips finished shards
+  --reference  data/ref/n1000k_manifest.parquet
+sbatch --array=0-63 cluster/gen_pool.sbatch
 bash cluster/finalize_pool.sh
 ```
 
-`finalize_pool.sh` combines the shard manifests, compares them with the reference,
-copies the frozen `norm_stats.npz` into the pool (it never recomputes it) and
-builds the nested training manifests.
+`finalize_pool.sh` merges the shard manifests, checks them against the reference, copies the frozen normalisation file, and writes the nested training manifests used by the scaling study. Then write the layout statistics for that pool:
 
-### Normalisation
+```bash
+source cluster/env.sh
+python scripts/make_layout_stats.py --config configs/layout82_overrides.yaml \
+  --manifest "$POOL/manifest.parquet" --norm-stats "$POOL/norm_stats.npz" \
+  --out "$POOL/layout82_stats.npz"
+```
 
-- **v1:** one set of patch statistics, `data/n1000k/norm_stats.npz` (keys
-  `log_a_mean/std`, `delta_phi_mean/std`), frozen once and reused for every run.
-  The phase-residual scale is the config value `model.residual_scale: 0.08152`.
-- **v2:** each zone has its own statistics, because a 256-sample patch advances
-  the phase about eight times as far as a 32-sample one. They are computed once by
-  `scripts/make_layout_stats.py` (section 4) and stored **inside every checkpoint**,
-  so evaluating a v2 checkpoint needs no extra file. The dataset still opens
-  `norm_stats.npz`, so both files are passed.
+A pool generated on another machine can differ from the laptop pool, so train and evaluate on one pool.
 
----
+A second test set, `data/fresh_test_s2026`, has 5,000 test waveforms and 1 validation waveform. The regression ablation evaluates on it. This repository does not contain the command that generated that set.
 
-## 4. Training the v2 model (82 tokens)
+## 3. Look at the data
 
-Times are for an RTX 4090 Laptop GPU. `$DATA` is the pool directory.
+```bash
+python scripts/eda_pool.py --manifest data/n1000k/manifest.parquet
+```
+
+This prints the split sizes and parameter ranges, and writes:
+
+- `paper_figs/out/eda_coverage.pdf`
+- `paper_figs/out/eda_waveforms.pdf`
+- `paper_figs/out/eda_cycles.pdf`
+
+The cycle plot uses 400 test waveforms. On that sample the cycle count runs from 33 to 56, and it rises with \(q\) and with \(\chi_{\mathrm{eff}}\).
+
+## 4. Train the v2 model
+
+v2 cuts each waveform into 82 tokens:
+
+| Zone | Patches | Samples per patch |
+|---|---:|---:|
+| inspiral | 35 | 256 |
+| late inspiral | 29 | 32 |
+| merger | 13 | 16 |
+| ringdown | 5 | 32 |
+
+Each token still stores 32 phase values. The network has about 3.1 million parameters.
+
+### 4.1 Layout statistics
+
+```bash
+python scripts/make_layout_stats.py --config configs/layout82_overrides.yaml \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz
+```
+
+This writes `data/n1000k/layout82_stats.npz`. Training needs that file. A finished checkpoint already stores the same statistics, so evaluation of that checkpoint does not need the file.
+
+### 4.2 Main training
 
 ```bash
 DATA=data/n1000k
 D="--data.manifest_path $DATA/manifest.parquet --data.norm_stats_path $DATA/norm_stats.npz \
    --model.layout_stats_path $DATA/layout82_stats.npz"
-```
 
-**Step 1: statistics per zone** (about a minute, once):
-
-```bash
-python scripts/make_layout_stats.py --config configs/layout82_overrides.yaml \
-  --manifest $DATA/manifest.parquet --norm-stats $DATA/norm_stats.npz --out $DATA/layout82_stats.npz
-```
-
-**Step 2: main training** with the v1 recipe unchanged (batch 128, 320 333 steps =
-41 epochs, cosine learning rate 3 × 10⁻⁴ → 3 × 10⁻⁵; about 4.4 h at 20 steps/s):
-
-```bash
 python main.py fit -c configs/n1000k_2p5m_final.yaml -c configs/layout82_overrides.yaml $D \
   --trainer.logger.init_args.name layout82_b128
 ```
 
-The last checkpoint of this step is **not** usable on its own (free-running
-mismatch about 5 × 10⁻²; see [§12](#12-known-limitations-and-lessons)).
+The recipe is batch 128, 320,333 steps, and a cosine learning rate from \(3 \times 10^{-4}\) to \(3 \times 10^{-5}\). On an RTX 4090 Laptop this takes about 4.4 hours. This run supplies the weights for the fine-tune.
 
-**Step 3: self-feed fine-tune**, 10 epochs, learning rate 3 × 10⁻⁵ → 3 × 10⁻⁶
-(about 1.6 h):
+The checkpoint is:
+
+```text
+logs/dev/layout82_b128/version_0/checkpoints/last.ckpt
+```
+
+If `version_0` already exists, Lightning writes `version_1`. Use the directory that the run actually created.
+
+### 4.3 Self-feed fine-tune
 
 ```bash
+DATA=data/n1000k
+D="--data.manifest_path $DATA/manifest.parquet --data.norm_stats_path $DATA/norm_stats.npz \
+   --model.layout_stats_path $DATA/layout82_stats.npz"
 MAIN=logs/dev/layout82_b128/version_0/checkpoints/last.ckpt
 python main.py fit -c configs/n1000k_2p5m_final.yaml -c configs/layout82_overrides.yaml \
   -c configs/finetune_overrides.yaml $D --init_weights $MAIN --seed_everything 2 \
@@ -195,15 +182,11 @@ python main.py fit -c configs/n1000k_2p5m_final.yaml -c configs/layout82_overrid
   --trainer.logger.init_args.name layout82_recipe_long
 ```
 
-- `--init_weights` takes the weights only; optimizer, schedule and all settings
-  come from the configs and the command line. (`--ckpt_path` would resume the old
-  run instead.)
-- **Self-feed:** half of the history tokens are replaced by the model's own
-  one-step predictions, with their error stretched 4 times (`self_feed_scale`) to
-  the size the model meets when it generates on its own. The targets stay the true
-  tokens. The model learns to correct a wrong history instead of building on it.
+`--init_weights` copies the weights only. Do not use `--ckpt_path` here: that would resume the old optimizer and schedule.
 
-**Step 4: average the last three epochs** (seconds):
+During fine-tuning, half of the history tokens are replaced by the model's own predictions, with the error multiplied by 4. The targets stay the true tokens.
+
+### 4.4 Average the last three epochs
 
 ```bash
 C=logs/finetune/layout82_recipe_long/version_0/checkpoints
@@ -211,418 +194,284 @@ python scripts/average_checkpoints.py --out $C/avg_7_9.ckpt \
   "$C/epoch-epoch=007.ckpt" "$C/epoch-epoch=008.ckpt" "$C/epoch-epoch=009.ckpt"
 ```
 
-Each epoch leaves a small systematic bias in the phase advance, with a different
-sign from epoch to epoch; the average cancels most of it. Averaging only works for
-close epochs at low learning rate: epochs 5 to 9 gave 2.8 × 10⁻⁴ instead of
-1.4 × 10⁻⁴ (training precision, tuning rows).
+The released copy of this averaged model is `models_release/layout82_v1.ckpt`. The commands below use that file. After a new training run, replace it with `$C/avg_7_9.ckpt`.
 
-**Step 5: evaluate in full precision** ([§6.2](#62-error-budget-both-models)).
-The averaged v2 model is better in fp32 than in the bf16 it was trained in
-(held-out median 5.0 × 10⁻⁵ against 1.4 × 10⁻⁴).
+## 5. Evaluate
 
----
+The test split has 5,000 waveforms. Rows 0–999 are the tuning rows. Rows 1000–4999 are the held-out rows used for the reported numbers.
 
-## 5. Training the v1 flagship (320 tokens)
+The frozen protocol is:
 
-`configs/n1000k_2p5m_final.yaml`: about 3.1 M parameters (paper label "2.5 M"),
-batch 128, bf16-mixed, cosine learning rate with 500 warm-up steps,
-`dphi_weight=30`, `la_weight=10`, `residual_scale=0.08152`,
-`max_steps = 320333 = 41 × 7813`.
+- start from the true first token
+- 12 Euler steps, one sample, seed 1234
+- PCHIP amplitude reconstruction
+- mismatch over the full waveform, optimised over time and phase
+- fp32 network, fp64 reconstruction
 
 ```bash
-python main.py fit --config configs/n1000k_2p5m_final.yaml
-export FT=path/to/last.ckpt          # the end-of-schedule checkpoint (step 320333)
-```
-
-The paper uses the end-of-schedule checkpoint, not early stopping by
-`val_mismatch`.
-
-`configs/n1000k_2p5m_regression.yaml` trains the same network with a deterministic
-regression head (the head ablation in the paper).
-
----
-
-## 6. Evaluation
-
-The test split has 5000 waveforms. Rows **0–999** are for tuning; rows
-**1000–4999** are held out and give the reported numbers. The mismatch is the
-white-noise mismatch over the full waveform, optimised over time and phase.
-
-### 6.1 Frozen protocol and Table 1 (both models)
-
-Canonical file: [`results/protocol/PROTOCOL.yaml`](results/protocol/PROTOCOL.yaml).
-
-| Knob | Value |
-|------|-------|
-| Generation | $\theta$-only, true first patch as start token |
-| Flow steps | 12 Euler steps, `mean_of=1`, `temperature=1`, seed `1234` |
-| Amplitude | PCHIP |
-| Checkpoint | final step of the 320 333-step schedule |
-
-```bash
+FT=models_release/layout82_v1.ckpt
 python paper_figs/fig_context_fraction.py eval --checkpoint "$FT" \
   --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
   --split test --n-waveforms 5000 --fractions 0 \
   --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
-  --out results/headline_K12_M1.csv
-python scripts/headline_table.py results/headline_K12_M1.csv --latex    # Table 1
-```
-
-The v2 model uses the same command; the scripts read the token layout from the
-checkpoint (5–10 min each on the laptop, estimate):
-
-```bash
-C=logs/finetune/layout82_recipe_long/version_0/checkpoints
-python paper_figs/fig_context_fraction.py eval --checkpoint $C/avg_7_9.ckpt \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --split test --n-waveforms 5000 --fractions 0 \
-  --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
   --out results/headline_82_avg79.csv
-python scripts/headline_table.py results/headline_82_avg79.csv --latex   # Table 1
-python paper_figs/fig_dephasing.py --checkpoint $C/avg_7_9.ckpt \
+python scripts/headline_table.py results/headline_82_avg79.csv --latex
+```
+
+The evaluation writes `results/headline_82_avg79.csv` and a `.json` sidecar with the same stem. Later figure scripts read that sidecar.
+
+`headline_table.py` prints the held-out median, the tuning median, the held-out median for \(\chi_{\mathrm{eff}} > 0.4\), and the gauge-fixed mismatch, each with a bootstrap interval.
+
+The error budget, including the representation floor and the teacher-forced error, is:
+
+```bash
+python scripts/eval_teacher_forced.py --checkpoint "$FT" \
   --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --eval-csv results/headline_82_avg79.csv --out fm_dephasing_82          # Figure 4
+  --first-row 1000 --n-waveforms 4000 --n-steps 12 \
+  --out results/tf_82_avg79_fp32_heldout.csv
 ```
 
-- `headline_table.py` prints the four rows of Table 1 (held out, tuning,
-  χ_eff > 0.4, gauge-fixed) with 95 % bootstrap intervals. Check it on the v1
-  CSV first: held out 3.25 × 10⁻⁴ [3.16, 3.33], 96.6 % [96.0, 97.2].
-- The v2 waveform covers 10 256 samples, the v1 waveform 10 240 (8 M more
-  ringdown for v2).
-- The v2 median should be close to the 5.03 × 10⁻⁵ of §6.2. That number comes
-  from `eval_teacher_forced.py`, a different script with the same generation,
-  settings and full-length mismatch; a small difference from GPU
-  non-determinism is possible.
+## 6. Paper figures
 
-### 6.2 Error budget (both models)
-
-`scripts/eval_teacher_forced.py` builds each waveform in several ways and compares
-each with the reference:
-
-| Row | How each token is obtained | What it measures |
-|---|---|---|
-| true tokens (floor) | nothing predicted | error of the representation |
-| teacher-forced | predicted from the **true** history | per-token error, without feedback |
-| only phase advance / log-amplitude / in-patch shape | one part predicted, rest true | which part carries the error |
-| free-running | predicted from the model's **own** history | what you get in use |
-
-A second table splits the phase error by time zone (the v2 zones; v1 checkpoints
-are binned at the same times). The layout is read from the checkpoint.
+Set the model once:
 
 ```bash
-C=logs/finetune/layout82_recipe_long/version_0/checkpoints
-EVH="--manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-     --first-row 1000 --n-waveforms 4000 --n-steps 12"
-
-python scripts/eval_teacher_forced.py --checkpoint $C/avg_7_9.ckpt $EVH \
-  --out results/tf_82_avg79_fp32_heldout.csv                     # full precision
-python scripts/train_numerics.py scripts/eval_teacher_forced.py \
-  --checkpoint $C/avg_7_9.ckpt $EVH --out results/tf_82_avg79_heldout.csv   # bf16, as in training
+FT=models_release/layout82_v1.ckpt
+MAN=data/n1000k/manifest.parquet
+NORM=data/n1000k/norm_stats.npz
 ```
 
-Measured on the 4000 held-out waveforms (free-running):
+Figures are written to `paper_figs/out/`.
 
-| | Median | p90 | p99 | Below 10⁻³ | Phase error at peak |
-|---|---|---|---|---|---|
-| v2, fp32 | 5.03 × 10⁻⁵ | 2.39 × 10⁻⁴ | 5.74 × 10⁻⁴ | 99.8 % | 0.024 rad |
-| v2, bf16 | 1.43 × 10⁻⁴ | 5.45 × 10⁻⁴ | 1.43 × 10⁻³ | 97.8 % | 0.055 rad |
-| v1, frozen protocol | 3.25 × 10⁻⁴ | 7.35 × 10⁻⁴ | 1.36 × 10⁻³ | 96.6 % | |
-
-A second sampler seed (`--seed 4321`) gave the same v2 numbers on the tuning rows
-(median 4.98 × 10⁻⁵ against 4.84 × 10⁻⁵). The v2 window covers 10 256 samples,
-the v1 window 10 240 (8 M more ringdown for v2).
-
-### 6.3 Error map (UQ)
-
-`scripts/error_map_calibration.py` predicts each waveform's mismatch from $\theta$
-(k-nearest neighbours on calibration rows) and adds a split-conformal bound that
-holds with probability ≥ 90 % for new $\theta$. Input is any per-waveform
-evaluation CSV; no GPU, seconds.
+### Waveform
 
 ```bash
-python scripts/error_map_calibration.py --csv results/headline_K12_M1.csv \
-  --n-cal 1000 --out results/error_map.csv
+python paper_figs/fig_waveform.py --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --eval-csv results/headline_82_avg79.csv --out fm_waveform_82
 ```
 
-So far it has been calibrated for v1 only.
+### Phase and amplitude error
 
-### 6.4 Paper figure scripts (both models)
+```bash
+python paper_figs/fig_dephasing.py --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --eval-csv results/headline_82_avg79.csv --out fm_dephasing_82
+```
 
-| Script | Figure | Command |
-|--------|--------|---------|
-| `fig_context_fraction.py` | accuracy against the length of the true start | `eval` / `plot`, see 6.1 |
-| `fig_param_map.py` | error map in $(q,\chi_{\mathrm{eff}})$ | `python paper_figs/fig_param_map.py results/headline_K12_M1.csv --rows headline --out fm_param_map` |
-| `fig_waveform.py` | true against model waveforms | `python paper_figs/fig_waveform.py --checkpoint "$FT" --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz --eval-csv results/headline_K12_M1.csv --out fm_waveform` |
-| `fig_dephasing.py` | phase and amplitude error against time | as `fig_waveform.py`, `--out fm_dephasing` |
-| `fig_calibration.py` | does the sample spread predict the error? | `eval ... --S 8 --n-waveforms 1000 --out results/calibration_K12.csv`, then `plot` |
-| `fig_scaling_final.py` | data-scaling law | `python paper_figs/fig_scaling_final.py --summary results/paper/scaling_summary.csv` |
-| `fig_speed_frontier.py` | timing and speed–accuracy frontier | see [§8](#8-speed) |
-| `fig_pe.py` | PE corner plots, bias against SNR, PE table | `python paper_figs/fig_pe.py --results results/pe --out fm_pe` |
+### Error map
 
-Every script that regenerates waveforms (`fig_context_fraction`, `fig_waveform`,
-`fig_dephasing`, `fig_calibration`, `fig_speed_frontier`) reads the token layout
-from the checkpoint, so the same commands work for v2 (replace `"$FT"` and the
-CSV name). Figures go to `paper_figs/out/`.
+```bash
+python paper_figs/fig_param_map.py results/headline_82_avg79.csv \
+  --rows headline --out fm_param_map_82
+```
 
----
+### Error prediction
 
-## 7. Scaling study
+```bash
+python scripts/error_map_calibration.py --csv results/headline_82_avg79.csv \
+  --n-cal 1000 --out results/error_map_82.csv --fig-out fm_error_map_82
+```
 
-**v1 (in the paper):** one pool; nested Sobol prefixes
-$N \in \{16\mathrm{k},\,40\mathrm{k},\,100\mathrm{k},\,251\mathrm{k},\,631\mathrm{k},\,1\mathrm{M}\}$;
-the same validation and test sets, the same frozen normalisation and the same
-320 333 steps for every run.
+### Accuracy against the length of the true start
+
+```bash
+python paper_figs/fig_context_fraction.py eval --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --split test --n-waveforms 1000 --fractions 0 0.25 0.5 0.75 \
+  --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
+  --out results/context_82.csv
+python paper_figs/fig_context_fraction.py plot results/context_82.csv --name fm_context_82
+```
+
+### Sample-spread calibration
+
+```bash
+python paper_figs/fig_calibration.py eval --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --eval-csv results/headline_82_avg79.csv \
+  --S 8 --n-waveforms 1000 --out results/calibration_82_avg79.csv
+python paper_figs/fig_calibration.py plot results/calibration_82_avg79.csv --out fm_calibration_82
+```
+
+### Speed
+
+The timing below uses the learned first token, so its cost is included.
+
+```bash
+python scripts/first_patch_tool.py fit --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --n-train 20000 --out models_release/first_patch_82.pt
+
+python paper_figs/fig_speed_frontier.py time --checkpoint "$FT" \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --first-patch models_release/first_patch_82.pt \
+  --steps 6 8 10 12 15 20 40 80 --batch-sizes 1 16 64 256 1024 \
+  --out results/speed_82.csv
+
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+python paper_figs/fig_speed_frontier.py ref --manifest "$MAN" \
+  --n 50 --out results/speed_nrhybsur_82.json
+
+python paper_figs/fig_speed_frontier.py ref --manifest "$MAN" \
+  --n 50 --processes 32 --out results/speed_nrhybsur_82_allcores.json
+```
+
+The accuracy points of the speed figure come from a step scan on the tuning rows, with the learned first token:
+
+```bash
+mkdir -p results/sampler_82
+for K in 6 8 10 12 15 20 40 80; do
+  python paper_figs/fig_context_fraction.py eval --checkpoint "$FT" \
+    --manifest "$MAN" --norm-stats "$NORM" \
+    --first-patch models_release/first_patch_82.pt \
+    --split test --n-waveforms 1000 --fractions 0 \
+    --n-steps "$K" --mean-of 1 --seed 1234 --amp-mode pchip \
+    --out results/sampler_82/K${K}_M1.csv
+done
+
+python paper_figs/fig_speed_frontier.py plot results/speed_82.csv \
+  --ref results/speed_nrhybsur_82.json \
+  --ref-all results/speed_nrhybsur_82_allcores.json \
+  --acc-glob "results/sampler_82/K*_M1.csv" --frozen-steps 12 \
+  --out fm_speed_82
+```
+
+Check the learned first token on the tuning rows before using it:
+
+```bash
+python scripts/first_patch_tool.py eval --checkpoint "$FT" \
+  --first-patch models_release/first_patch_82.pt \
+  --manifest "$MAN" --norm-stats "$NORM" \
+  --n-waveforms 1000 --n-steps 12 --out results/first_patch_82_eval.csv
+```
+
+## 7. Parameter estimation
+
+Use the PE environment. The eight runs are SNR 15, 30, 60, and 120, each for NRHybSur3dq8 and for the surrogate.
+
+```bash
+export FT=models_release/layout82_v1.ckpt
+export LAL_DATA_PATH=/path/to/lal_data_dir
+
+python pe/check_wrapper.py --checkpoint "$FT" \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --asd asd/ET_HFLF_cryo_15km.txt \
+  --first-patch models_release/first_patch_82.pt \
+  --out results/pe_v2_check.json
+
+python pe/run_pe.py --model fm --snr 30 --test --checkpoint "$FT" \
+  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
+  --asd asd/ET_HFLF_cryo_15km.txt \
+  --first-patch models_release/first_patch_82.pt
+
+FT="$FT" OUT=results/pe_v2 EXTRA="--first-patch models_release/first_patch_82.pt" \
+  bash pe/run_all_pe.sh
+
+python paper_figs/fig_pe.py --results results/pe_v2 \
+  --check-json results/pe_v2_check.json --out fm_pe_82
+```
+
+Each run writes `results/pe_v2/<model>_snr<snr>/`. An interrupted nessai run resumes from that directory. The figure script writes `paper_figs/out/fm_pe_82_corner_snr15.pdf` and the same for SNR 30, 60, and 120, plus `paper_figs/out/fm_pe_82_vs_snr.pdf`.
+
+## 8. Scaling study
+
+The scaling sizes are 16k, 40k, 100k, 251k, 631k, and 1M. Every size uses the same validation set, the same test rows 0–999, the same frozen statistics, and 320,333 main-training steps.
+
+For v2, each size has one main run with seed 42, then three self-feed fine-tunes with seeds 1, 2, and 3. The fine-tune averages steps 62,504, 70,317, and 78,130.
 
 ```bash
 python scripts/make_subset_manifests.py --manifest data/n1000k/manifest.parquet \
   --sizes 16000 40000 100000 251000 631000 1000000
-DRY=1 bash cluster/submit_scaling.sh            # print the plan
-bash cluster/submit_scaling.sh                  # all sizes, seed 0
-SEEDS="1 2" bash cluster/submit_scaling.sh      # more seeds
+```
+
+On the cluster, after `cluster/env.sh` points at the pool and `$POOL/layout82_stats.npz` exists:
+
+```bash
+bash cluster/smoke_scaling_v2.sh
+DRY=1 bash cluster/submit_scaling_v2.sh
+bash cluster/submit_scaling_v2.sh
+```
+
+The default submit covers 16k through 631k. The 1M jobs are submitted separately. If the 1M main checkpoint is missing, that submit trains it:
+
+```bash
+SIZES="1000000" FT_SEEDS="1 2 3" bash cluster/submit_scaling_v2.sh
+```
+
+The jobs write `logs/scaling_v2/N<N>/ft_seed<S>/checkpoints/avg_7_9.ckpt`. The published 1M point used the laptop models: seed 2 is `models_release/layout82_v1.ckpt`, and seed 1 is `logs/finetune/layout82_recipe_long_seed1/version_0/checkpoints/avg_7_9.ckpt`. `scripts/run_scaling_v2.py` looks for those two 1M files, and for the three fine-tunes of each smaller size.
+
+After those checkpoints are in place:
+
+```bash
+python scripts/run_scaling_v2.py
+```
+
+This evaluates any missing model, writes `results/paper/scaling_summary_v2.csv`, and writes `paper_figs/out/fm_scaling_82.pdf`.
+
+The v1 scaling study uses the same sizes and seed 0:
+
+```bash
+DRY=1 bash cluster/submit_scaling.sh
+bash cluster/submit_scaling.sh
 python scripts/make_scaling_summary.py --glob 'results/scaling/N*_seed*.csv' \
   --out results/paper/scaling_summary.csv
+python paper_figs/fig_scaling_final.py --summary results/paper/scaling_summary.csv \
+  --flagship-seed 0 --seed-label seed
 ```
 
-`configs/scaling_overrides.yaml` sets validation and checkpoints every 7813 steps,
-so the last file is exactly the end of the schedule. Each job evaluates rows 0–999
-with the frozen protocol.
+## 9. Train the v1 model
 
-**v2 (full recipe of §4 at every size).** Same sizes and the same frozen
-statistics (`norm_stats.npz` and `layout82_stats.npz` of the full pool) for every
-N. Per size: one main run (seed 42, as the laptop 1M run), then three self-feed
-fine-tunes from it (seeds 1, 2, 3), each averaged and evaluated on rows 0–999.
-The seed spread of v2 comes from the fine-tune (two fine-tunes of one main run
-differ 3.4×), so three fine-tune seeds measure the known noise; the main-run noise
-is not measured.
-
-Checkpoints are saved by step (every 7813 steps = one 1M epoch), never by epoch:
-at N = 16k an epoch is 125 steps. "Epochs 7–9" of the 1M fine-tune are steps
-62 504, 70 317 and 78 130, and those are averaged at every N.
+v1 is the same network with 320 patches of 32 samples.
 
 ```bash
-# on the cluster, once: the layout statistics of the full pool (copy of the laptop file)
-sha256sum "$POOL/layout82_stats.npz"            # must equal the laptop's data/n1000k/layout82_stats.npz
-bash cluster/smoke_scaling_v2.sh                # CPU, about 1 minute: both stages + resume
-DRY=1 SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh     # print the plan
-SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh           # 5 sizes x (main + 3 fine-tunes)
-# 1M: copy the laptop main run to logs/scaling_v2/N1000000/main/checkpoints/step=320333.ckpt, then
-SIZES=1000000 FT_SEEDS=3 SBATCH_ARGS="--partition=..." bash cluster/submit_scaling_v2.sh
-python scripts/make_scaling_summary.py --glob 'results/scaling_v2/N*_seed*.csv' \
-  --out results/paper/scaling_summary_v2.csv
+python main.py fit --config configs/n1000k_2p5m_final.yaml
 ```
 
-The fine-tunes wait for their main run (`--dependency=afterok`), so the whole grid
-is queued at once. Jobs are safe to resubmit: finished parts are skipped and a
-killed run resumes from `last.ckpt`. Keep `num_workers: 0`: the shard plan and the
-prefetch thread live in the main process (each worker would decode the same shard).
-Cost: about 4.4 GPU hours per main run and 1.6 h per fine-tune
-(laptop 4090 numbers).
+The paper checkpoint is the end of the 320,333-step schedule, `last.ckpt` of that run. Evaluate it with the same protocol as section 5.
 
----
-
-## 8. Speed
-
-Measured with `pe/time_fm.py` on an RTX 4090 Laptop GPU, warm calls, CUDA graphs
-(`GW_FAST_ROUTE=cudagraph`), milliseconds per waveform:
-
-| Batch | v1, learned first patch | v2, total | v2, of which NRHybSur3dq8 (first token) |
-|---|---|---|---|
-| 1 | 190 | 108 | small |
-| 1024 | 6.0 | 6.5 | 5.5 |
-
-v2 needs 82 sequential steps instead of 320. Its network alone takes about 1 ms
-per waveform at batch 1024 (±10 %, from timings rounded to 0.1 s); today the total
-is dominated by NRHybSur3dq8, which still supplies the first token. A first-patch
-network for v2, as v1 has, is the next step. For comparison, NRHybSur3dq8 needs
-6.0 ms per waveform on one CPU core and 1.5 ms on 32 cores. The v2 timing was
-measured with a model of the same architecture before weight averaging, which does
-not change the speed.
+The regression-head ablation repeats the v2 recipe with `--model.head_mode regression`:
 
 ```bash
-GW_FAST_ROUTE=cudagraph python pe/time_fm.py --checkpoint <checkpoint> \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --batches 1 64 1024 [--first-patch first_patch.pt]       # v1 or v2 network (must match the model)
+bash run_regression_ablation.sh
 ```
 
-The first call of each batch size compiles (1 to 2.5 minutes) and prints many
-`AUTOTUNE` and `out of resource` lines; these are harmless.
+That script stops if `logs/dev/layout82_b128_reg` or `logs/finetune/layout82_recipe_long_reg` already exists.
 
-v1 first-patch network:
-
-```bash
-python scripts/first_patch_tool.py fit --checkpoint "$FT" \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --n-train 20000 --out first_patch.pt
-python scripts/first_patch_tool.py eval --checkpoint "$FT" --first-patch first_patch.pt \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --n-waveforms 1000 --n-steps 12 --out results/first_patch_eval.csv
-```
-
-v2 first-patch network: the same tool; it reads the layout from the checkpoint.
-The v2 first token is one 256-sample patch (128 M, from −5000 M), normalised with
-the first zone's statistics. The network stores the layout and those statistics
-and is refused by a model with another token format. It depends only on the data
-and the layout statistics, not on the model weights, so one network serves both
-v2 seeds (they share the statistics file).
-
-```bash
-M=models_release/layout82_v1.ckpt
-# 1. fit (minutes): first tokens of 20 000 training waveforms
-python scripts/first_patch_tool.py fit --checkpoint $M \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --n-train 20000 --out models_release/first_patch_82.pt
-# 2. decision test on the tuning rows: true vs learned first token, same noise
-python scripts/first_patch_tool.py eval --checkpoint $M --first-patch models_release/first_patch_82.pt \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --n-waveforms 1000 --n-steps 12 --out results/first_patch_82_eval.csv
-# 3. standalone Table 1 on the fresh set (if 2 passes)
-python paper_figs/fig_context_fraction.py eval --checkpoint $M --first-patch models_release/first_patch_82.pt \
-  --manifest data/fresh_test_s2026/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --split test --n-waveforms 5000 --fractions 0 \
-  --n-steps 12 --mean-of 1 --seed 1234 --amp-mode pchip \
-  --out results/headline_82_fresh_learned.csv
-python scripts/headline_table.py results/headline_82_fresh_learned.csv --latex
-```
-
-The "true" column of step 2 is the headline evaluation itself: on rows 0–999 it
-reproduces `mm_pt_full` of `results/headline_82_avg79.csv` (same seed rule, same
-batches of 64). Check that first.
-
-The full speed–accuracy frontier (v1):
-
-```bash
-python paper_figs/fig_speed_frontier.py time --checkpoint "$FT" \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --steps 6 8 10 12 15 20 40 80 --batch-sizes 1 16 64 256 1024 --out results/speed_model.csv
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-python paper_figs/fig_speed_frontier.py ref --manifest data/n1000k/manifest.parquet \
-  --n 50 --out results/speed_nrhybsur.json
-python paper_figs/fig_speed_frontier.py plot results/speed_model.csv \
-  --ref results/speed_nrhybsur.json --acc-glob "results/sampler*/K*_M1.csv" --frozen-steps 12
-```
-
----
-
-## 9. Parameter estimation with ET (2L)
-
-Use the `igwn-py311` env (gwsurrogate + bilby + nessai + CUDA torch). The
-wrapper `pe/fm_waveform.py` accepts v1 and v2 checkpoints; the first token comes
-from NRHybSur3dq8, or from the model's own first-patch network with `--first-patch`
-(v1 or v2, §8). Every waveform uses
-the same fixed noise draw, so the model is a deterministic function of $\theta$.
-The PE results in the paper are for v1.
-
-**Design.** Zero-noise injection of NRHybSur3dq8 (detector frame
-$m_1=200\,M_\odot$, $m_2=100\,M_\odot$, $\chi=0.3/-0.2$) through the same wrapper
-as the recovery. Network: ET 2L (Sardinia + Meuse-Rhine, 15 km arms, 45°),
-CoBA HFLF-cryo ASD; detectors in `pe/et_detectors.py`. Sky fixed; orbital phase
-marginalised. Eight sampled parameters: chirp mass, mass ratio, $\chi_1$, $\chi_2$,
-luminosity distance, $\theta_{jn}$, $\psi$, geocent time. Sampler nessai with a
-vectorised GPU likelihood. Grid: SNR $\in\{15,30,60,120\}$ × {reference, model}.
-
-```bash
-export LAL_DATA_PATH=/path/to/lal_data_dir
-export FT=path/to/checkpoint
-
-# 1. wrapper checks (A: wrapper vs LAL, B: model vs reference, C: batch independence, D: timing)
-python pe/check_wrapper.py --checkpoint "$FT" \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --asd asd/ET_HFLF_cryo_15km.txt --out results/pe_check.json
-
-# 2. smoke test (ln L at the truth, ms per likelihood)
-python pe/run_pe.py --model fm --snr 30 --test --checkpoint "$FT" \
-  --manifest data/n1000k/manifest.parquet --norm-stats data/n1000k/norm_stats.npz \
-  --asd asd/ET_HFLF_cryo_15km.txt            # add --first-patch <network of this model> (v1 or v2)
-
-# 3. all eight runs (ONLY=fm / ONLY=nr, SNRS="30 60", OUT=results/pe)
-bash pe/run_all_pe.sh
-
-# 4. figures and table
-python paper_figs/fig_pe.py --results results/pe --out fm_pe
-```
-
-Each run writes `posterior.csv`, `summary.json` and the nessai state to
-`results/pe/<model>_snr<snr>/`; nessai resumes if interrupted.
-
----
-
-## 10. Diagnostic scripts
-
-| Script | What it does |
-|---|---|
-| `scripts/eval_teacher_forced.py` | error budget and phase error per time zone (§6.2) |
-| `scripts/measure_floor.py` | error of the representation for any patch layout, no model; split into amplitude and phase |
-| `scripts/make_layout_stats.py` | per-zone normalisation for a v2 layout |
-| `scripts/average_checkpoints.py` | averages the weights of several epochs of one run |
-| `scripts/train_numerics.py` | runs any script under bf16 autocast, as in training: `python scripts/train_numerics.py <script> <args>` |
-| `scripts/headline_table.py` | Table 1 from an evaluation CSV, with bootstrap intervals (§6.1) |
-| `scripts/measure_dphi_bias.py` | systematic against random part of the per-patch phase-advance error (v1 only; refuses v2, use `eval_teacher_forced.py`) |
-| `scripts/eval_stride.py` | accuracy when several patches are drawn per transformer step (both models; it was worse for v1) |
-| `scripts/first_patch_tool.py` | fit and evaluate the first-patch network (v1 and v2; the network must match the model's token format) |
-| `scripts/error_map_calibration.py` | error map with conformal bound (§6.3) |
-
-Example, representation floor for several layouts:
-
-```bash
-python scripts/measure_floor.py --manifest data/n1000k/manifest.parquet \
-  --norm-stats data/n1000k/norm_stats.npz --patch-lens 32 --coarse 128 256 --merger 16
-```
-
----
-
-## 11. Repository layout
+## 10. Repository layout
 
 ```text
-asd/                  ET ASD files (download; see asd/README.md)
-cluster/              SLURM helpers: pool generation, v1 scaling study
-configs/              n1000k_2p5m_final.yaml (v1 recipe, also the base of v2)
-                      layout82_overrides.yaml (v2 layout), finetune_overrides.yaml,
-                      scaling_overrides.yaml, n1000k_2p5m_regression.yaml
-data_generation/      NRHybSur3dq8 evaluation, sharding, sampling
-datasets/             patch dataset, DataModule, normalisation
-models/               transformer, flow head, Lightning module,
-                      patch_layout.py (v2 tokens), first_patch_net.py
-paper_figs/           paper figure scripts
-pe/                   PE wrapper, ET detectors, checks, timing
-scripts/              data tools, evaluation and diagnostics (§10)
+asd/                  ET noise curves
+cluster/              SLURM jobs for pool generation and scaling
+configs/              training recipes
+data_generation/      NRHybSur3dq8 sampling and shard writing
+datasets/             waveform dataset and normalisation
+models/               network, flow head, v2 patch layout
+paper_figs/           figure scripts; outputs go to paper_figs/out/
+pe/                   parameter estimation
+scripts/              data, training helpers, evaluation
 tests/                pytest suite
-results/protocol/     frozen evaluation protocol and audit notes
-main.py               Lightning CLI (fit / validate / test; --init_weights for fine-tuning)
+main.py               training entry point
 ```
 
----
+Optional diagnostics, not required for the figures above:
 
-## 12. Known limitations and lessons
+| Script | Role |
+|---|---|
+| `scripts/measure_floor.py` | representation error of a patch layout |
+| `scripts/eval_stride.py` | accuracy when several patches are drawn per step |
+| `scripts/measure_dphi_bias.py` | phase-advance bias of a v1 checkpoint |
+| `scripts/train_numerics.py` | run another script under bf16 autocast |
+| `scripts/scaling_diagnosis.py` | lean and scatter of a scaling checkpoint |
 
-- **Window.** The training window is 5000 M before merger. For a start at about
-  5 Hz this means heavy detector-frame binaries (roughly ≳ 200–300 $M_\odot$).
-- **Start token.** v1 has a learned first patch. For v2 the code exists
-  (`first_patch_tool.py`, §8); its network and its accuracy cost are not yet measured.
-- **v2 rests on one run.** A repeat with another seed is pending.
-- **The free-running accuracy is set by a tiny systematic bias** in the predicted
-  phase advance (about 0.06 % of the advance). The free-running mismatch of one
-  model differed 50 times between neighbouring epochs near the end of training.
-  Never judge a model by a single checkpoint: settle it at low learning rate,
-  average epochs, or evaluate several.
-- **Recipe sensitivity.** v2 trained at batch 512 with a higher learning rate
-  was much worse, and so was a fine-tune of v1 starting at 10⁻⁴. The gentle fine-tune
-  at 3 × 10⁻⁵ and the self-feed were what made v2 work.
-- **Precision.** Before self-feed, v2 models were 10 times worse in fp32 than in
-  bf16; the averaged v2 model is better in fp32. State the precision with every
-  number, and compare models in the same precision.
-- **Tail.** The v2 waveforms above 10⁻³ have not been examined yet. For v1 the
-  error is largest near the edge of the box ($q \gtrsim 7$,
-  $\chi_{\mathrm{eff}} \gtrsim 0.6$).
-- **CPU against GPU.** Single waveforms can differ slightly (rounding over many
-  steps); compare statistics on one device.
+## 11. Limits
 
----
+- The training window starts 5000 M before merger. In a detector this corresponds to heavy binaries.
+- The headline evaluation starts from the true first token. The learned first token is a separate check.
+- Quote the precision with every mismatch. The averaged v2 model is evaluated in fp32.
+- A single late checkpoint can move a lot. The reported v2 model is the average of fine-tune epochs 7, 8, and 9.
 
-## 13. Citation / acknowledgements
+## References
 
-- **NRHybSur3dq8:** Varma et al., Phys. Rev. D 99, 064045 (2019).
-- **gwsurrogate**, **bilby**, **nessai**, **LALSuite** developers and maintainers.
-- **ET detectors and CoBA noise curves:** Branchesi et al. 2023,
-  [arXiv:2303.15923](https://arxiv.org/abs/2303.15923).
-
-Paper citation: _TBD_.
+- NRHybSur3dq8: Varma et al., Phys. Rev. D 99, 064045 (2019).
+- Einstein Telescope noise curves: Branchesi et al. 2023, [arXiv:2303.15923](https://arxiv.org/abs/2303.15923).

@@ -31,7 +31,16 @@ ORDER_COLS = ("sobol_index", "gen_index", "global_index")
 
 
 def shard_number(path: str) -> int:
-    m = re.findall(r"(\d+)", Path(str(path)).stem)
+    """Shard / part index from the file name.
+
+    waveforms_00012.h5      -> 12
+    waveforms_p10_00000.h5  -> 10   (merged PALMA parts; the last number is 0)
+    """
+    stem = Path(str(path)).stem
+    m = re.search(r"_p(\d+)_", stem)
+    if m:
+        return int(m.group(1))
+    m = re.findall(r"(\d+)", stem)
     return int(m[-1]) if m else 0
 
 

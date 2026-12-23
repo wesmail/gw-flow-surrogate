@@ -188,10 +188,10 @@ def main() -> None:
         axi = ax[r, 0]
         axi.plot(t, np.abs(ho) / sc, color="k", lw=1.6, label="NRHybSur3dq8", zorder=2)
         axi.plot(t, np.abs(ha) / sc, color=C["fm"], lw=1.4, ls="--",
-                 label="flow-matching surrogate", zorder=3)
+                 label="our model", zorder=3)
         axi.set_xlim(t[0], t[-1])
         axi.set_ylim(-0.02, 1.12)
-        axi.set_ylabel(r"$|h_{22}|$ (normalised)")
+        axi.set_ylabel(r"$|h_{22}|$ (normalized)")
         axi.set_title(
             f"{res['label']}\n"
             f"$q={res['q']:.1f}$, $\\chi_\\mathrm{{eff}}={res['ce']:+.2f}$, "
@@ -210,14 +210,14 @@ def main() -> None:
             axi.plot(t[m], ho.real[m] / sc, color="k", lw=1.5, solid_capstyle="round",
                      label="NRHybSur3dq8", zorder=2)
             axi.plot(t[m], ha.real[m] / sc, color=C["fm"], lw=1.35, ls=(0, (3.2, 1.6)),
-                     solid_capstyle="round", label="flow-matching surrogate", zorder=3)
+                     solid_capstyle="round", label="our model", zorder=3)
             axi.set_xlim(lo, hi)
             sc_local = float(np.abs(ho[m]).max()) / sc
             axi.set_ylim(-1.2 * sc_local, 1.2 * sc_local)
             if r == 0:
                 axi.set_title(title, fontsize=11, pad=8)
             if r == 0 and c == 1:
-                axi.set_ylabel(r"$\mathrm{Re}\,h_{22}$ (normalised)")
+                axi.set_ylabel(r"$\mathrm{Re}\,h_{22}$ (normalized)")
         if r == nr - 1:
             for c in range(3):
                 ax[r, c].set_xlabel(r"$t\,[M]$")

@@ -61,6 +61,9 @@ def main() -> None:
     ap.add_argument("--talk", action="store_true")
     ap.add_argument("--single", action="store_true",
                     help="one panel: colour = median, number in each cell = %% above target")
+    ap.add_argument("--column", action="store_true",
+                    help="with --single: one journal column (3.25 in, 8/7 pt text); include with "
+                         "\\includegraphics[width=\\linewidth]")
     a = ap.parse_args()
 
     import matplotlib.pyplot as plt
@@ -84,8 +87,15 @@ def main() -> None:
     med_m = np.ma.masked_where(few, med); bad_m = np.ma.masked_where(few, bad)
 
     apply_style(talk=a.talk)
+    if a.column and not a.single:
+        raise SystemExit("--column needs --single")
+    cell_fs = 7
+    if a.column:   # drawn at print size: no shrinking in LaTeX, text prints at its nominal size
+        plt.rcParams.update({"font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8,
+                             "legend.fontsize": 7, "xtick.labelsize": 7, "ytick.labelsize": 7})
+        cell_fs = 6
     if a.single:
-        fig, ax0 = plt.subplots(figsize=(5.5, 4.0), constrained_layout=True)
+        fig, ax0 = plt.subplots(figsize=(3.25, 2.55) if a.column else (5.5, 4.0), constrained_layout=True)
         ax0.set_facecolor("#E6E6E6"); ax0.grid(False)
         norm = LogNorm(vmin=a.vmin, vmax=a.vmax)
         pa = ax0.pcolormesh(q_edges, c_edges, med_m, cmap="viridis", norm=norm, shading="flat")
@@ -95,7 +105,7 @@ def main() -> None:
                 if not few[j, i]:
                     light = norm(med[j, i]) > 0.6          # yellow cells: dark text
                     ax0.text(0.5 * (q_edges[i] + q_edges[i + 1]), 0.5 * (c_edges[j] + c_edges[j + 1]),
-                             f"{100 * bad[j, i]:.0f}", ha="center", va="center", fontsize=7,
+                             f"{100 * bad[j, i]:.0f}", ha="center", va="center", fontsize=cell_fs,
                              color="black" if light else "white")
         ax0.set_xlabel("mass ratio $q$"); ax0.set_ylabel(r"effective spin $\chi_\mathrm{eff}$")
         ax0.set_xlim(q_edges[0], q_edges[-1]); ax0.set_ylim(c_edges[0], c_edges[-1])
